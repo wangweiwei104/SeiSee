@@ -3567,16 +3567,11 @@ void MainWindow::on_actionBatch_Screenshots_triggered()
     QStringList comparePaths;
     for (const ComparisonFile &file : comparisonFiles)
         comparePaths.append(file.path);
-    SeisFile *file = seisSrc.Sfile();
-    const QString currentFile = file && file->Active() ? curFileName : QString();
     BatchScreenshotDialog dialog(directory, BatchScreenshotDialog::folderFiles(directory),
-                                 comparePaths, currentFile, m_batchScreenshotSettings, this);
+                                 comparePaths, m_batchScreenshotSettings, this);
     connect(&dialog, &BatchScreenshotDialog::exportRequested, this,
             [this, &dialog](const QStringList &paths, const BatchScreenshotOptions &options) {
                 dialog.setExportStatus(runBatchScreenshots(paths, options, &dialog));
-                SeisFile *current = seisSrc.Sfile();
-                if (current && current->Active())
-                    dialog.setCurrentFile(curFileName);
             });
     if (dialog.exec() == QDialog::Accepted) {
         m_batchScreenshotSettings = dialog.settings();

@@ -50,12 +50,10 @@ class BatchScreenshotDialog : public QDialog
 public:
     BatchScreenshotDialog(const QString &directory, const QStringList &files,
                           const QStringList &comparisonFiles,
-                          const QString &currentFile,
                           const BatchScreenshotSettings &settings, QWidget *parent);
     static int fileType(const QString &path);
     static QStringList folderFiles(const QString &directory);
 
-    void setCurrentFile(const QString &path);
     void setExportStatus(const QString &status);
     BatchScreenshotSettings settings() const;
 
@@ -81,7 +79,6 @@ private:
     QPushButton *m_cancel;
     QVector<QPair<BatchScreenshotOptions::NameField, QCheckBox *>> m_nameFields;
     const QStringList m_comparisonFiles;
-    QString m_currentFile;
 };
 
 #endif

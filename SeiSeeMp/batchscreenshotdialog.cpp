@@ -36,12 +36,10 @@ QString fileKey(const QString &path)
 BatchScreenshotDialog::BatchScreenshotDialog(const QString &directory,
                                              const QStringList &files,
                                              const QStringList &comparisonFiles,
-                                             const QString &currentFile,
                                              const BatchScreenshotSettings &settings,
                                              QWidget *parent)
     : QDialog(parent)
     , m_comparisonFiles(comparisonFiles)
-    , m_currentFile(currentFile)
 {
     setObjectName("batchScreenshotDialog");
     setWindowTitle(tr("Batch Screenshots"));
@@ -210,8 +208,7 @@ BatchScreenshotDialog::BatchScreenshotDialog(const QString &directory,
         if (!validateOutputFolder())
             return;
         const BatchScreenshotSettings draft = this->settings();
-        const QStringList files = draft.enabled ? draft.files : QStringList{m_currentFile};
-        emit exportRequested(files, draft.options);
+        emit exportRequested(draft.files, draft.options);
     });
     connect(m_cancel, &QPushButton::clicked, this, &QDialog::reject);
     addFiles(files, false);
@@ -287,9 +284,9 @@ void BatchScreenshotDialog::updateControls()
         state = checked == m_files->count() ? Qt::Checked : Qt::PartiallyChecked;
     m_selectAll->setCheckState(state);
 
-    const bool hasFormat = m_format->count() > 0;
-    m_ok->setEnabled(!batch || (checked > 0 && hasFormat));
-    m_apply->setEnabled(hasFormat && (batch ? checked > 0 : !m_currentFile.isEmpty()));
+    const bool canExportBatch = batch && checked > 0 && m_format->count() > 0;
+    m_ok->setEnabled(!batch || canExportBatch);
+    m_apply->setEnabled(canExportBatch);
 }
 
 bool BatchScreenshotDialog::validateOutputFolder()
@@ -323,12 +320,6 @@ BatchScreenshotSettings BatchScreenshotDialog::settings() const
     result.options.format = m_format->currentData().toByteArray();
     result.options.dpi = m_dpi->currentData().toInt();
     return result;
-}
-
-void BatchScreenshotDialog::setCurrentFile(const QString &path)
-{
-    m_currentFile = path;
-    updateControls();
 }
 
 void BatchScreenshotDialog::setExportStatus(const QString &status)
