@@ -840,6 +840,8 @@ ImageExportWorker::ImageExportWorker(const QImage &image,
                                      const QString &outputPath,
                                      const QRect &selectionRect,
                                      const QColor &selectionColor,
+                                     const QByteArray &format,
+                                     const std::shared_ptr<std::atomic<bool>> &cancelFlag,
                                      QObject *parent)
     : Worker(parent)
     , m_image(image)
@@ -847,15 +849,11 @@ ImageExportWorker::ImageExportWorker(const QImage &image,
     , m_outputPath(outputPath)
     , m_selectionRect(selectionRect)
     , m_selectionColor(selectionColor)
-    , m_cancelRequested(false)
+    , m_format(format)
+    , m_cancelRequested(cancelFlag)
     , m_wasCanceled(false)
     , m_succeeded(false)
 {
-}
-
-void ImageExportWorker::requestCancel()
-{
-    m_cancelRequested.store(true);
 }
 
 void ImageExportWorker::process()
@@ -865,7 +863,7 @@ void ImageExportWorker::process()
         emit finished();
     };
 
-    if (m_cancelRequested.load()) {
+    if (m_cancelRequested->load()) {
         m_wasCanceled = true;
         finish();
         return;
@@ -879,7 +877,7 @@ void ImageExportWorker::process()
         finish();
         return;
     }
-    if (m_cancelRequested.load()) {
+    if (m_cancelRequested->load()) {
         m_wasCanceled = true;
         finish();
         return;
@@ -911,7 +909,8 @@ void ImageExportWorker::process()
     }
     imagePainter.end();
 
-    emit exportProgress(tr("Encoding and saving PNG..."));
+    emit exportProgress(tr("Encoding and saving %1...")
+                            .arg(QString::fromLatin1(m_format.toUpper())));
     QSaveFile outputFile(m_outputPath);
     if (!outputFile.open(QIODevice::WriteOnly)) {
         m_errorString = outputFile.errorString();
@@ -919,9 +918,9 @@ void ImageExportWorker::process()
         return;
     }
 
-    QImageWriter writer(&outputFile, "png");
+    QImageWriter writer(&outputFile, m_format);
     if (!writer.write(m_image)) {
-        if (m_cancelRequested.load())
+        if (m_cancelRequested->load())
             m_wasCanceled = true;
         else
             m_errorString = writer.errorString();
@@ -930,7 +929,7 @@ void ImageExportWorker::process()
         return;
     }
 
-    if (m_cancelRequested.load()) {
+    if (m_cancelRequested->load()) {
         m_wasCanceled = true;
         outputFile.cancelWriting();
         finish();

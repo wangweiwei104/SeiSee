@@ -51,6 +51,9 @@
 
 #include "workthread.h"
 
+#include <functional>
+#include <memory>
+
 #define VERSION "4.0.5"
 
 /*
@@ -73,6 +76,7 @@ namespace Ui {
     class MainWindow;
 }
 
+struct BatchScreenshotOptions;
 class QAction;
 class QSplitter;
 
@@ -293,6 +297,7 @@ private slots:
     void on_clearTraceHighlightBtn_pressed();
 
     void on_captureBtn_pressed();
+    void on_actionBatch_Screenshots_triggered();
 
     void on_exportHiResBtn_pressed();
 
@@ -410,6 +415,16 @@ private:
     bool colorMapMode;
 
     void captureCurrentView(int dpi);
+    QString prepareScreenshot(int dpi, QImage &image,
+                              SeisSectionCaptureSnapshot &snapshot);
+    void startScreenshotExport(const QImage &image,
+                               const SeisSectionCaptureSnapshot &snapshot,
+                               const QString &path, const QByteArray &format,
+                               bool includeOverlays,
+                               const std::function<void(bool, const QString &)> &finished);
+    void captureBatchScreenshot(const QString &path,
+                                const BatchScreenshotOptions &options,
+                                const std::function<void(bool, const QString &)> &finished);
     void finishHighResolutionExport();
     void showFileContextMenu(MyStringTable *grid, const QPoint &position,
                              bool comparisonGrid);
@@ -506,12 +521,11 @@ private:
     int m_exportDpi = 300;
     QStringList m_recentDirectories;
     QThread *m_exportThread = nullptr;
-    ImageExportWorker *m_exportWorker = nullptr;
+    std::shared_ptr<std::atomic<bool>> m_exportCancelFlag;
     bool m_exportInProgress = false;
     bool m_exportCancellationRequested = false;
     bool m_closeAfterExport = false;
     bool m_exportWorkerCanceled = false;
-    bool m_exportWorkerSucceeded = false;
     QString m_exportWorkerError;
 
     GfxSrcFile seisSrc;
@@ -585,7 +599,7 @@ private:
 
     int ScanDelay();
 
-    int OpenSeisFile(int frm);
+    int OpenSeisFile(int frm, bool scanDelay = true);
 
     void ArrangeSections();
 
