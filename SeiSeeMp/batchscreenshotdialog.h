@@ -12,7 +12,6 @@ class QComboBox;
 class QLabel;
 class QLineEdit;
 class QListWidget;
-class QProgressBar;
 class QPushButton;
 
 struct BatchScreenshotOptions
@@ -30,11 +29,18 @@ struct BatchScreenshotOptions
     };
     Q_DECLARE_FLAGS(NameFields, NameField)
 
-    NameFields nameFields;
+    NameFields nameFields = ViewRange;
     QString directory;
     QString timestamp;
-    QByteArray format;
-    int dpi;
+    QByteArray format = "png";
+    int dpi = 300;
+};
+
+struct BatchScreenshotSettings
+{
+    bool enabled = false;
+    QStringList files;
+    BatchScreenshotOptions options;
 };
 
 class BatchScreenshotDialog : public QDialog
@@ -44,53 +50,38 @@ class BatchScreenshotDialog : public QDialog
 public:
     BatchScreenshotDialog(const QString &directory, const QStringList &files,
                           const QStringList &comparisonFiles,
-                          const QString &currentFile, QWidget *parent);
+                          const QString &currentFile,
+                          const BatchScreenshotSettings &settings, QWidget *parent);
     static int fileType(const QString &path);
     static QStringList folderFiles(const QString &directory);
 
     void setCurrentFile(const QString &path);
-    void finishItem(bool cancelled, const QString &error);
-
-public slots:
-    void reject() override;
+    void setExportStatus(const QString &status);
+    BatchScreenshotSettings settings() const;
 
 signals:
-    void captureRequested(const QString &path, const BatchScreenshotOptions &options);
-    void cancellationRequested();
+    void exportRequested(const QStringList &files, const BatchScreenshotOptions &options);
 
 private:
     void addFiles(const QStringList &files, bool checked);
     void updateControls();
-    void start(bool closeOnSuccess);
-    void next();
-    void finish();
+    bool validateOutputFolder();
 
     QCheckBox *m_batch;
     QCheckBox *m_selectAll;
     QPushButton *m_importComparison;
     QPushButton *m_loadFolder;
     QListWidget *m_files;
-    QWidget *m_output;
     QLineEdit *m_directory;
     QComboBox *m_format;
     QComboBox *m_dpi;
     QLabel *m_status;
-    QProgressBar *m_progress;
     QPushButton *m_ok;
     QPushButton *m_apply;
     QPushButton *m_cancel;
     QVector<QPair<BatchScreenshotOptions::NameField, QCheckBox *>> m_nameFields;
     const QStringList m_comparisonFiles;
     QString m_currentFile;
-
-    BatchScreenshotOptions m_options;
-    QStringList m_pending;
-    QStringList m_errors;
-    int m_index = 0;
-    int m_saved = 0;
-    bool m_running = false;
-    bool m_cancelled = false;
-    bool m_closeOnSuccess = false;
 };
 
 #endif

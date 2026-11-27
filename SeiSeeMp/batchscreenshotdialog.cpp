@@ -3,7 +3,6 @@
 
 #include <QCheckBox>
 #include <QComboBox>
-#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
@@ -17,10 +16,8 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMessageBox>
-#include <QProgressBar>
 #include <QPushButton>
 #include <QSignalBlocker>
-#include <QTimer>
 #include <QVBoxLayout>
 
 namespace {
@@ -40,6 +37,7 @@ BatchScreenshotDialog::BatchScreenshotDialog(const QString &directory,
                                              const QStringList &files,
                                              const QStringList &comparisonFiles,
                                              const QString &currentFile,
+                                             const BatchScreenshotSettings &settings,
                                              QWidget *parent)
     : QDialog(parent)
     , m_comparisonFiles(comparisonFiles)
@@ -57,8 +55,8 @@ BatchScreenshotDialog::BatchScreenshotDialog(const QString &directory,
     auto *input = new QGroupBox(tr("Input"), this);
     auto *inputLayout = new QVBoxLayout(input);
     m_batch = new QCheckBox(tr("Batch"), input);
-    m_batch->setChecked(true);
-    m_batch->setToolTip(tr("Turn off to capture only the open file."));
+    m_batch->setChecked(settings.options.directory.isEmpty() || settings.enabled);
+    m_batch->setToolTip(tr("Save with OK to use the selected files from the main screenshot button."));
     inputLayout->addWidget(m_batch);
 
     auto *inputActions = new QHBoxLayout;
@@ -82,7 +80,6 @@ BatchScreenshotDialog::BatchScreenshotDialog(const QString &directory,
     layout->addWidget(input, 1);
 
     auto *output = new QGroupBox(tr("Output"), this);
-    m_output = output;
     auto *outputLayout = new QGridLayout(output);
     auto *nameLabel = new QLabel(tr("Name"), output);
     nameLabel->setToolTip(tr("Checked fields are appended to the image filename."));
@@ -101,7 +98,7 @@ BatchScreenshotDialog::BatchScreenshotDialog(const QString &directory,
     };
     for (const auto &entry : labels) {
         auto *box = new QCheckBox(entry.second, output);
-        box->setChecked(entry.first == BatchScreenshotOptions::ViewRange);
+        box->setChecked(settings.options.nameFields.testFlag(entry.first));
         box->setToolTip(nameLabel->toolTip());
         const int index = m_nameFields.size();
         nameLayout->addWidget(box, index / 3, index % 3);
@@ -118,6 +115,9 @@ BatchScreenshotDialog::BatchScreenshotDialog(const QString &directory,
         if (writers.contains(format))
             m_format->addItem(QString::fromLatin1(format.toUpper()), format);
     }
+    const int formatIndex = m_format->findData(settings.options.format);
+    if (formatIndex >= 0)
+        m_format->setCurrentIndex(formatIndex);
     auto *formatLabel = new QLabel(tr("Format"), output);
     formatLabel->setBuddy(m_format);
     outputLayout->addWidget(formatLabel, 1, 0);
@@ -127,17 +127,20 @@ BatchScreenshotDialog::BatchScreenshotDialog(const QString &directory,
     m_dpi->setObjectName("screenshotDpi");
     for (const int dpi : {300, 600, 900})
         m_dpi->addItem(QString::number(dpi), dpi);
+    m_dpi->setCurrentIndex(m_dpi->findData(settings.options.dpi));
     auto *dpiLabel = new QLabel(tr("DPI"), output);
     dpiLabel->setBuddy(m_dpi);
     outputLayout->addWidget(dpiLabel, 2, 0);
     outputLayout->addWidget(m_dpi, 2, 1, Qt::AlignLeft);
 
-    m_directory = new QLineEdit(QDir::toNativeSeparators(directory), output);
+    const QString destination = settings.options.directory.isEmpty()
+                                    ? directory : settings.options.directory;
+    m_directory = new QLineEdit(QDir::toNativeSeparators(destination), output);
     m_directory->setObjectName("screenshotOutputDirectory");
     m_directory->setCursorPosition(0);
     m_directory->setToolTip(m_directory->text());
     connect(m_directory, &QLineEdit::textChanged, m_directory, &QLineEdit::setToolTip);
-    auto *folderLabel = new QLabel(tr("Folder"), output);
+    auto *folderLabel = new QLabel(tr("Output Folder"), output);
     folderLabel->setBuddy(m_directory);
     auto *browse = new QPushButton(tr("Browse…"), output);
     outputLayout->addWidget(folderLabel, 3, 0);
@@ -149,14 +152,12 @@ BatchScreenshotDialog::BatchScreenshotDialog(const QString &directory,
     m_status->setTextFormat(Qt::PlainText);
     m_status->setWordWrap(true);
     layout->addWidget(m_status);
-    m_progress = new QProgressBar(this);
-    m_progress->hide();
-    layout->addWidget(m_progress);
     auto *actions = new QHBoxLayout;
     actions->addStretch();
     m_ok = new QPushButton(tr("OK"), this);
     m_ok->setObjectName("screenshotOk");
     m_ok->setDefault(true);
+    m_ok->setToolTip(tr("Save settings for the main screenshot button."));
     actions->addWidget(m_ok);
     m_apply = new QPushButton(tr("Apply"), this);
     m_apply->setObjectName("screenshotApply");
@@ -201,10 +202,20 @@ BatchScreenshotDialog::BatchScreenshotDialog(const QString &directory,
             m_directory->setCursorPosition(0);
         }
     });
-    connect(m_ok, &QPushButton::clicked, this, [this]() { start(true); });
-    connect(m_apply, &QPushButton::clicked, this, [this]() { start(false); });
-    connect(m_cancel, &QPushButton::clicked, this, &BatchScreenshotDialog::reject);
+    connect(m_ok, &QPushButton::clicked, this, [this]() {
+        if (!m_batch->isChecked() || validateOutputFolder())
+            accept();
+    });
+    connect(m_apply, &QPushButton::clicked, this, [this]() {
+        if (!validateOutputFolder())
+            return;
+        const BatchScreenshotSettings draft = this->settings();
+        const QStringList files = draft.enabled ? draft.files : QStringList{m_currentFile};
+        emit exportRequested(files, draft.options);
+    });
+    connect(m_cancel, &QPushButton::clicked, this, &QDialog::reject);
     addFiles(files, false);
+    addFiles(settings.files, true);
 }
 
 int BatchScreenshotDialog::fileType(const QString &path)
@@ -263,13 +274,11 @@ void BatchScreenshotDialog::addFiles(const QStringList &files, bool checked)
 
 void BatchScreenshotDialog::updateControls()
 {
-    const bool batch = m_batch->isChecked() && !m_running;
-    m_batch->setEnabled(!m_running);
+    const bool batch = m_batch->isChecked();
     m_files->setEnabled(batch);
     m_selectAll->setEnabled(batch && m_files->count() > 0);
     m_importComparison->setEnabled(batch && !m_comparisonFiles.isEmpty());
     m_loadFolder->setEnabled(batch);
-    m_output->setEnabled(!m_running);
     int checked = 0;
     for (int row = 0; row < m_files->count(); ++row)
         checked += (m_files->item(row)->checkState() == Qt::Checked);
@@ -277,122 +286,52 @@ void BatchScreenshotDialog::updateControls()
     if (checked > 0)
         state = checked == m_files->count() ? Qt::Checked : Qt::PartiallyChecked;
     m_selectAll->setCheckState(state);
-    const bool hasInput = m_batch->isChecked() ? checked > 0 : !m_currentFile.isEmpty();
-    const bool canExport = !m_running && hasInput && m_format->count() > 0;
-    m_ok->setEnabled(canExport);
-    m_apply->setEnabled(canExport);
+
+    const bool hasFormat = m_format->count() > 0;
+    m_ok->setEnabled(!batch || (checked > 0 && hasFormat));
+    m_apply->setEnabled(hasFormat && (batch ? checked > 0 : !m_currentFile.isEmpty()));
 }
 
-void BatchScreenshotDialog::start(bool closeOnSuccess)
+bool BatchScreenshotDialog::validateOutputFolder()
 {
-    if (m_running)
-        return;
-    const QFileInfo output(m_directory->text().trimmed());
-    if (!output.isDir()) {
-        QMessageBox::warning(this, windowTitle(), tr("Choose an existing output folder."));
-        return;
+    const QString path = m_directory->text().trimmed();
+    if (!path.isEmpty() && QFileInfo(path).isDir())
+        return true;
+    QMessageBox::warning(this, windowTitle(), tr("Choose an existing output folder."));
+    m_directory->setFocus();
+    return false;
+}
+
+BatchScreenshotSettings BatchScreenshotDialog::settings() const
+{
+    BatchScreenshotSettings result;
+    result.enabled = m_batch->isChecked();
+    for (int row = 0; row < m_files->count(); ++row) {
+        const auto *item = m_files->item(row);
+        if (item->checkState() == Qt::Checked)
+            result.files.append(item->data(Qt::UserRole).toString());
     }
 
-    m_pending.clear();
-    if (m_batch->isChecked()) {
-        for (int row = 0; row < m_files->count(); ++row) {
-            auto *item = m_files->item(row);
-            if (item->checkState() == Qt::Checked)
-                m_pending.append(item->data(Qt::UserRole).toString());
-        }
-    } else if (!m_currentFile.isEmpty()) {
-        m_pending.append(m_currentFile);
-    }
-    if (m_pending.isEmpty())
-        return;
-
-    m_options.directory = output.absoluteFilePath();
-    m_options.nameFields = {};
+    const QString folder = m_directory->text().trimmed();
+    result.options.directory = folder.isEmpty()
+                                 ? QDir::currentPath() : QFileInfo(folder).absoluteFilePath();
+    result.options.nameFields = {};
     for (const auto &entry : m_nameFields) {
         if (entry.second->isChecked())
-            m_options.nameFields |= entry.first;
+            result.options.nameFields |= entry.first;
     }
-    m_options.format = m_format->currentData().toByteArray();
-    m_options.dpi = m_dpi->currentData().toInt();
-    m_options.timestamp = QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz");
-
-    m_closeOnSuccess = closeOnSuccess;
-    m_running = true;
-    m_cancelled = false;
-    m_index = 0;
-    m_saved = 0;
-    m_errors.clear();
-    m_progress->setRange(0, m_pending.size());
-    m_progress->setValue(0);
-    m_progress->show();
-    updateControls();
-    QTimer::singleShot(0, this, &BatchScreenshotDialog::next);
-}
-
-void BatchScreenshotDialog::next()
-{
-    if (m_cancelled || m_index == m_pending.size()) {
-        finish();
-        return;
-    }
-    const QString &path = m_pending.at(m_index);
-    m_status->setText(tr("Exporting %1 of %2 · %3")
-                          .arg(m_index + 1).arg(m_pending.size())
-                          .arg(QFileInfo(path).fileName()));
-    emit captureRequested(path, m_options);
+    result.options.format = m_format->currentData().toByteArray();
+    result.options.dpi = m_dpi->currentData().toInt();
+    return result;
 }
 
 void BatchScreenshotDialog::setCurrentFile(const QString &path)
 {
     m_currentFile = path;
-}
-
-void BatchScreenshotDialog::finishItem(bool cancelled, const QString &error)
-{
-    if (!m_running)
-        return;
-    if (cancelled) {
-        m_cancelled = true;
-    } else {
-        if (error.isEmpty())
-            ++m_saved;
-        else
-            m_errors.append(tr("%1 — %2").arg(QDir::toNativeSeparators(m_pending.at(m_index)), error));
-        m_progress->setValue(++m_index);
-    }
-    QTimer::singleShot(0, this, &BatchScreenshotDialog::next);
-}
-
-void BatchScreenshotDialog::finish()
-{
-    m_running = false;
-    m_progress->hide();
-    m_cancel->setEnabled(true);
     updateControls();
-    const QString summary = tr("Saved %1 of %2 images to %3.")
-                                .arg(m_saved).arg(m_pending.size())
-                                .arg(QDir::toNativeSeparators(m_options.directory));
-    m_status->setText(m_cancelled ? tr("Cancelled. %1").arg(summary) : summary);
-    if (!m_errors.isEmpty()) {
-        QMessageBox report(QMessageBox::Warning, windowTitle(),
-                           tr("%1 file(s) failed to export. %2").arg(m_errors.size()).arg(summary),
-                           QMessageBox::Ok, this);
-        report.setTextFormat(Qt::PlainText);
-        report.setDetailedText(m_errors.join('\n'));
-        report.exec();
-    } else if (m_closeOnSuccess && !m_cancelled) {
-        accept();
-    }
 }
 
-void BatchScreenshotDialog::reject()
+void BatchScreenshotDialog::setExportStatus(const QString &status)
 {
-    if (!m_running) {
-        QDialog::reject();
-        return;
-    }
-    m_cancelled = true;
-    m_cancel->setEnabled(false);
-    m_status->setText(tr("Cancelling…"));
-    emit cancellationRequested();
+    m_status->setText(status);
 }

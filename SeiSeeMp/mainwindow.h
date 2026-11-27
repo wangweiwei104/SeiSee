@@ -40,6 +40,7 @@
 
 #include "aboutdialog.h"
 #include "axisdialog.h"
+#include "batchscreenshotdialog.h"
 #include "edithdrdialog.h"
 #include "procparmdialog.h"
 #include "saveasdialog.h"
@@ -76,7 +77,6 @@ namespace Ui {
     class MainWindow;
 }
 
-struct BatchScreenshotOptions;
 class QAction;
 class QSplitter;
 
@@ -296,7 +296,7 @@ private slots:
 
     void on_clearTraceHighlightBtn_pressed();
 
-    void on_captureBtn_pressed();
+    void on_captureBtn_clicked();
     void on_actionBatch_Screenshots_triggered();
 
     void on_exportHiResBtn_pressed();
@@ -422,6 +422,8 @@ private:
                                const QString &path, const QByteArray &format,
                                bool includeOverlays,
                                const std::function<void(bool, const QString &)> &finished);
+    QString runBatchScreenshots(const QStringList &paths,
+                                BatchScreenshotOptions options, QWidget *parent);
     void captureBatchScreenshot(const QString &path,
                                 const BatchScreenshotOptions &options,
                                 const std::function<void(bool, const QString &)> &finished);
@@ -519,6 +521,8 @@ private:
     QScrollBar *verticalAxisScrollBar;
     GfxTimeLabel *timeLabel = nullptr;
     int m_exportDpi = 300;
+    BatchScreenshotSettings m_batchScreenshotSettings;
+    bool m_batchScreenshotRunning = false;
     QStringList m_recentDirectories;
     QThread *m_exportThread = nullptr;
     std::shared_ptr<std::atomic<bool>> m_exportCancelFlag;

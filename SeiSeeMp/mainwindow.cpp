@@ -1,11 +1,11 @@
 #include "mainwindow.h"
-#include "batchscreenshotdialog.h"
 #include "ui_mainwindow.h"
 
 #include <QBoxLayout>
 #include <QComboBox>
 #include <QClipboard>
 
+#include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
 #include <QEventLoop>
@@ -26,7 +26,9 @@
 #include <QPalette>
 #include <QPixmap>
 #include <QPen>
+#include <QProgressDialog>
 #include <QPushButton>
+#include <QScopedValueRollback>
 #include <QScrollBar>
 #include <QSettings>
 #include <QSignalBlocker>
@@ -126,6 +128,7 @@ MainWindow::MainWindow(QWidget *parent)
     QCoreApplication::setLibraryPaths(paths);
 
     ui->setupUi(this);
+    ui->captureBtn->setToolTip(tr("Capture screenshot"));
     ui->goBackBtn->setEnabled(false);
     const auto setWhiteBackground = [](QWidget *widget) {
         widget->setAutoFillBackground(true);
@@ -2025,7 +2028,7 @@ int MainWindow::xprintf(QPlainTextEdit *edit, const char *fmt, ...)
 
 void MainWindow::closeEvent(QCloseEvent *event)
 {
-    if (findChild<BatchScreenshotDialog *>()) {
+    if (m_batchScreenshotRunning || findChild<BatchScreenshotDialog *>()) {
         event->ignore();
         return;
     }
@@ -3553,7 +3556,7 @@ void MainWindow::on_clearTraceHighlightBtn_pressed()
 
 void MainWindow::on_actionBatch_Screenshots_triggered()
 {
-    if (m_exportInProgress || m_exportThread) {
+    if (m_exportInProgress || m_batchScreenshotRunning) {
         showScreenshotToast(this, tr("Export in progress"),
                             tr("Wait for the current image export to finish."),
                             ToastPreset::INFORMATION);
@@ -3567,27 +3570,106 @@ void MainWindow::on_actionBatch_Screenshots_triggered()
     SeisFile *file = seisSrc.Sfile();
     const QString currentFile = file && file->Active() ? curFileName : QString();
     BatchScreenshotDialog dialog(directory, BatchScreenshotDialog::folderFiles(directory),
-                                 comparePaths, currentFile, this);
-    connect(&dialog, &BatchScreenshotDialog::captureRequested, this,
-            [this, &dialog](const QString &path, const BatchScreenshotOptions &options) {
-                captureBatchScreenshot(path, options,
-                    [this, &dialog](bool cancelled, const QString &error) {
-                        SeisFile *currentFile = seisSrc.Sfile();
-                        if (currentFile && currentFile->Active())
-                            dialog.setCurrentFile(curFileName);
-                        dialog.finishItem(cancelled, error);
-                    });
-            });
-    connect(&dialog, &BatchScreenshotDialog::cancellationRequested, this,
-            [this]() {
-                if (m_exportCancelFlag)
-                    m_exportCancelFlag->store(true);
+                                 comparePaths, currentFile, m_batchScreenshotSettings, this);
+    connect(&dialog, &BatchScreenshotDialog::exportRequested, this,
+            [this, &dialog](const QStringList &paths, const BatchScreenshotOptions &options) {
+                dialog.setExportStatus(runBatchScreenshots(paths, options, &dialog));
+                SeisFile *current = seisSrc.Sfile();
+                if (current && current->Active())
+                    dialog.setCurrentFile(curFileName);
             });
     if (dialog.exec() == QDialog::Accepted) {
-        showScreenshotToast(this, tr("Export complete"),
-                            tr("Screenshots were saved to the output folder."),
-                            ToastPreset::SUCCESS);
+        m_batchScreenshotSettings = dialog.settings();
+        ui->captureBtn->setToolTip(m_batchScreenshotSettings.enabled
+            ? tr("Capture batch screenshots (%1 files)").arg(m_batchScreenshotSettings.files.size())
+            : tr("Capture screenshot"));
     }
+}
+
+QString MainWindow::runBatchScreenshots(const QStringList &paths,
+                                       BatchScreenshotOptions options,
+                                       QWidget *parent)
+{
+    if (m_exportInProgress || m_batchScreenshotRunning)
+        return tr("Wait for the current image export to finish.");
+
+    const QString title = tr("Exporting Screenshots");
+    if (paths.isEmpty() || !QFileInfo(options.directory).isDir()) {
+        const QString error = tr("Check the selected files and output folder in Batch Screenshots.");
+        QMessageBox::warning(parent, title, error);
+        return error;
+    }
+
+    const QScopedValueRollback<bool> running(m_batchScreenshotRunning, true);
+    options.timestamp = QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz");
+    QProgressDialog progress(tr("Preparing screenshots…"), tr("Cancel"),
+                             0, paths.size(), parent);
+    progress.setObjectName("batchScreenshotProgress");
+    progress.setWindowTitle(title);
+    progress.setWindowModality(Qt::WindowModal);
+    progress.setAutoClose(false);
+    progress.setAutoReset(false);
+    progress.setMinimumDuration(0);
+
+    QEventLoop loop;
+    int index = 0;
+    int saved = 0;
+    QStringList errors;
+    bool cancelled = false;
+    connect(&progress, &QProgressDialog::canceled, this, [&]() {
+        cancelled = true;
+        if (m_exportCancelFlag)
+            m_exportCancelFlag->store(true);
+    });
+
+    std::function<void()> next = [&]() {
+        if (cancelled || index == paths.size()) {
+            loop.quit();
+            return;
+        }
+        const QString &path = paths.at(index);
+        progress.setLabelText(tr("Exporting %1 of %2 · %3")
+                                  .arg(index + 1).arg(paths.size())
+                                  .arg(QFileInfo(path).fileName()));
+        captureBatchScreenshot(path, options, [&](bool itemCancelled, const QString &error) {
+            if (itemCancelled) {
+                cancelled = true;
+            } else {
+                if (error.isEmpty())
+                    ++saved;
+                else
+                    errors.append(tr("%1 — %2").arg(QDir::toNativeSeparators(paths.at(index)), error));
+                ++index;
+                if (!cancelled)
+                    progress.setValue(index);
+            }
+            QTimer::singleShot(0, &progress, next);
+        });
+    };
+    progress.setValue(0);
+    progress.show();
+    QTimer::singleShot(0, &progress, next);
+    loop.exec();
+    progress.hide();
+
+    QString summary = tr("Saved %1 of %2 images to %3.")
+                          .arg(saved).arg(paths.size())
+                          .arg(QDir::toNativeSeparators(options.directory));
+    if (cancelled)
+        summary = tr("Cancelled. %1").arg(summary);
+    if (!errors.isEmpty()) {
+        QMessageBox report(QMessageBox::Warning, title,
+                           tr("%1 file(s) failed to export. %2").arg(errors.size()).arg(summary),
+                           QMessageBox::Ok, parent);
+        report.setTextFormat(Qt::PlainText);
+        report.setDetailedText(errors.join('\n'));
+        report.exec();
+    } else if (parent == this) {
+        showScreenshotToast(this,
+                            cancelled ? tr("Export cancelled") : tr("Export complete"),
+                            summary, cancelled ? ToastPreset::INFORMATION : ToastPreset::SUCCESS);
+    }
+    return summary;
 }
 
 void MainWindow::captureBatchScreenshot(
@@ -3746,13 +3828,28 @@ void MainWindow::startScreenshotExport(
     m_exportThread->start();
 }
 
-void MainWindow::on_captureBtn_pressed()
+void MainWindow::on_captureBtn_clicked()
 {
-    captureCurrentView(0);
+    if (m_batchScreenshotRunning)
+        return;
+    if (!m_batchScreenshotSettings.enabled) {
+        captureCurrentView(0);
+        return;
+    }
+    if (m_exportInProgress) {
+        showScreenshotToast(this, tr("Export in progress"),
+                            tr("Wait for the current image export to finish."),
+                            ToastPreset::INFORMATION);
+        return;
+    }
+    runBatchScreenshots(m_batchScreenshotSettings.files,
+                        m_batchScreenshotSettings.options, this);
 }
 
 void MainWindow::on_exportHiResBtn_pressed()
 {
+    if (m_batchScreenshotRunning)
+        return;
     if (m_exportInProgress) {
         m_exportCancellationRequested = true;
         if (m_exportCancelFlag)
