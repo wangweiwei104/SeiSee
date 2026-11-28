@@ -2,6 +2,7 @@
 #define WORKTHREAD_H
 
 #include <atomic>
+#include <memory>
 #include <vector>
 
 #ifdef _MSC_VER
@@ -258,13 +259,14 @@ public:
     explicit ImageExportWorker(const QImage &image,
                                const SeisSectionCaptureSnapshot &snapshot,
                                const QString &outputPath,
-                               const QRect &selectionRect = QRect(),
-                               const QColor &selectionColor = QColor(),
+                               const QRect &selectionRect,
+                               const QColor &selectionColor,
+                               const QByteArray &format,
+                               const std::shared_ptr<std::atomic<bool>> &cancelFlag,
                                QObject *parent = 0);
 
     void setOverlay(const QPicture &overlay) { m_overlay = overlay; }
 
-    void requestCancel();
 
 signals:
     void exportProgress(QString message);
@@ -277,7 +279,8 @@ protected:
     QString m_outputPath;
     QRect m_selectionRect;
     QColor m_selectionColor;
-    std::atomic<bool> m_cancelRequested;
+    QByteArray m_format;
+    std::shared_ptr<std::atomic<bool>> m_cancelRequested;
     bool m_wasCanceled;
     bool m_succeeded;
     QString m_errorString;

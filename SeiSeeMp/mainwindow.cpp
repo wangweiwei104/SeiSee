@@ -5,6 +5,7 @@
 #include <QComboBox>
 #include <QClipboard>
 
+#include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
 #include <QEventLoop>
@@ -25,7 +26,9 @@
 #include <QPalette>
 #include <QPixmap>
 #include <QPen>
+#include <QProgressDialog>
 #include <QPushButton>
+#include <QScopedValueRollback>
 #include <QScrollBar>
 #include <QSettings>
 #include <QSignalBlocker>
@@ -42,6 +45,7 @@
 #include <cmath>
 #include <functional>
 #include <limits>
+#include <memory>
 #include "Toast.h"
 #include "customcontrols.h"
 #include "exportdpimenustyle.h"
@@ -63,6 +67,19 @@
 #include "util2qt.h"
 
 namespace {
+
+QString uniqueScreenshotPath(const QString &directory, const QString &name)
+{
+    const QDir output(directory);
+    const QFileInfo info(name);
+    QString path = output.filePath(name);
+    for (int number = 1; QFileInfo::exists(path) || QFileInfo(path).isSymLink(); ++number) {
+        path = output.filePath(QString("%1_%2.%3")
+                                   .arg(info.completeBaseName()).arg(number)
+                                   .arg(info.suffix()));
+    }
+    return path;
+}
 
 void showScreenshotToast(QWidget *parent, const QString &title,
                          const QString &text, ToastPreset preset)
@@ -111,6 +128,7 @@ MainWindow::MainWindow(QWidget *parent)
     QCoreApplication::setLibraryPaths(paths);
 
     ui->setupUi(this);
+    ui->captureBtn->setToolTip(tr("Capture screenshot"));
     ui->goBackBtn->setEnabled(false);
     const auto setWhiteBackground = [](QWidget *widget) {
         widget->setAutoFillBackground(true);
@@ -1034,8 +1052,8 @@ MainWindow::~MainWindow()
     if (fkDialog) fkDialog->shutdown();
     if (frequencyDialog) frequencyDialog->shutdown();
     if (m_exportThread && m_exportThread->isRunning()) {
-        if (m_exportWorker)
-            m_exportWorker->requestCancel();
+        if (m_exportCancelFlag)
+            m_exportCancelFlag->store(true);
         m_exportThread->wait();
     }
     /*
@@ -2010,6 +2028,10 @@ int MainWindow::xprintf(QPlainTextEdit *edit, const char *fmt, ...)
 
 void MainWindow::closeEvent(QCloseEvent *event)
 {
+    if (m_batchScreenshotRunning || findChild<BatchScreenshotDialog *>()) {
+        event->ignore();
+        return;
+    }
     if (velocityDialog)
         velocityDialog->close();
     if (fkDialog) fkDialog->close();
@@ -2018,8 +2040,8 @@ void MainWindow::closeEvent(QCloseEvent *event)
     if (m_exportInProgress) {
         m_closeAfterExport = true;
         m_exportCancellationRequested = true;
-        if (m_exportWorker)
-            m_exportWorker->requestCancel();
+        if (m_exportCancelFlag)
+            m_exportCancelFlag->store(true);
         m_exportStatus->setText(tr("Cancelling export before closing..."));
         event->ignore();
         return;
@@ -2170,7 +2192,7 @@ int MainWindow::ScanDelay()
     return 0;
 }
 
-int MainWindow::OpenSeisFile(int frm)
+int MainWindow::OpenSeisFile(int frm, bool scanDelay)
 {
     int n;
 
@@ -2276,7 +2298,7 @@ int MainWindow::OpenSeisFile(int frm)
     _dly_min = 0;
     _dly_max = 0;
 
-    if (ui->ckDly->isChecked() && sf->ThIdx("DELRECT") >= 0) {
+    if (scanDelay && ui->ckDly->isChecked() && sf->ThIdx("DELRECT") >= 0) {
         ScanDelay();
 
         return 0;
@@ -3532,17 +3554,301 @@ void MainWindow::on_clearTraceHighlightBtn_pressed()
     seisSct.setSelTr(-1);
 }
 
-void MainWindow::on_captureBtn_pressed()
+void MainWindow::on_actionBatch_Screenshots_triggered()
 {
-    captureCurrentView(0);
+    if (m_exportInProgress || m_batchScreenshotRunning) {
+        showScreenshotToast(this, tr("Export in progress"),
+                            tr("Wait for the current image export to finish."),
+                            ToastPreset::INFORMATION);
+        return;
+    }
+
+    const QString directory = QDir(curDir).absolutePath();
+    QStringList comparePaths;
+    for (const ComparisonFile &file : comparisonFiles)
+        comparePaths.append(file.path);
+    BatchScreenshotDialog dialog(directory, BatchScreenshotDialog::folderFiles(directory),
+                                 comparePaths, m_batchScreenshotSettings, this);
+    connect(&dialog, &BatchScreenshotDialog::exportRequested, this,
+            [this, &dialog](const QStringList &paths, const BatchScreenshotOptions &options) {
+                dialog.setExportStatus(runBatchScreenshots(paths, options, &dialog));
+            });
+    if (dialog.exec() == QDialog::Accepted) {
+        m_batchScreenshotSettings = dialog.settings();
+        ui->captureBtn->setToolTip(m_batchScreenshotSettings.enabled
+            ? tr("Capture batch screenshots (%1 files)").arg(m_batchScreenshotSettings.files.size())
+            : tr("Capture screenshot"));
+    }
+}
+
+QString MainWindow::runBatchScreenshots(const QStringList &paths,
+                                       BatchScreenshotOptions options,
+                                       QWidget *parent)
+{
+    if (m_exportInProgress || m_batchScreenshotRunning)
+        return tr("Wait for the current image export to finish.");
+
+    const QString title = tr("Exporting Screenshots");
+    if (paths.isEmpty() || !QFileInfo(options.directory).isDir()) {
+        const QString error = tr("Check the selected files and output folder in Batch Screenshots.");
+        QMessageBox::warning(parent, title, error);
+        return error;
+    }
+
+    const QScopedValueRollback<bool> running(m_batchScreenshotRunning, true);
+    options.timestamp = QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz");
+    QProgressDialog progress(tr("Preparing screenshots…"), tr("Cancel"),
+                             0, paths.size(), parent);
+    progress.setObjectName("batchScreenshotProgress");
+    progress.setWindowTitle(title);
+    progress.setWindowModality(Qt::WindowModal);
+    progress.setAutoClose(false);
+    progress.setAutoReset(false);
+    progress.setMinimumDuration(0);
+
+    QEventLoop loop;
+    int index = 0;
+    int saved = 0;
+    QStringList errors;
+    bool cancelled = false;
+    connect(&progress, &QProgressDialog::canceled, this, [&]() {
+        cancelled = true;
+        if (m_exportCancelFlag)
+            m_exportCancelFlag->store(true);
+    });
+
+    std::function<void()> next = [&]() {
+        if (cancelled || index == paths.size()) {
+            loop.quit();
+            return;
+        }
+        const QString &path = paths.at(index);
+        progress.setLabelText(tr("Exporting %1 of %2 · %3")
+                                  .arg(index + 1).arg(paths.size())
+                                  .arg(QFileInfo(path).fileName()));
+        captureBatchScreenshot(path, options, [&](bool itemCancelled, const QString &error) {
+            if (itemCancelled) {
+                cancelled = true;
+            } else {
+                if (error.isEmpty())
+                    ++saved;
+                else
+                    errors.append(tr("%1 — %2").arg(QDir::toNativeSeparators(paths.at(index)), error));
+                ++index;
+                if (!cancelled)
+                    progress.setValue(index);
+            }
+            QTimer::singleShot(0, &progress, next);
+        });
+    };
+    progress.setValue(0);
+    progress.show();
+    QTimer::singleShot(0, &progress, next);
+    loop.exec();
+    progress.hide();
+
+    QString summary = tr("Saved %1 of %2 images to %3.")
+                          .arg(saved).arg(paths.size())
+                          .arg(QDir::toNativeSeparators(options.directory));
+    if (cancelled)
+        summary = tr("Cancelled. %1").arg(summary);
+    if (!errors.isEmpty()) {
+        QMessageBox report(QMessageBox::Warning, title,
+                           tr("%1 file(s) failed to export. %2").arg(errors.size()).arg(summary),
+                           QMessageBox::Ok, parent);
+        report.setTextFormat(Qt::PlainText);
+        report.setDetailedText(errors.join('\n'));
+        report.exec();
+    } else if (parent == this) {
+        showScreenshotToast(this,
+                            cancelled ? tr("Export cancelled") : tr("Export complete"),
+                            summary, cancelled ? ToastPreset::INFORMATION : ToastPreset::SUCCESS);
+    }
+    return summary;
+}
+
+void MainWindow::captureBatchScreenshot(
+    const QString &path, const BatchScreenshotOptions &options,
+    const std::function<void(bool, const QString &)> &finished)
+{
+    SeisFile *original = seisSrc.Sfile();
+    bool useCurrent = original && original->Active() &&
+                      normalizedComparisonPath(path) == normalizedComparisonPath(curFileName);
+    std::unique_ptr<SeisFile> input;
+    if (!useCurrent) {
+        const int type = BatchScreenshotDialog::fileType(path);
+        switch (type) {
+        case 1: input.reset(new SgyFile); break;
+        case 2: input.reset(new SuFile); break;
+        case 3: input.reset(new CstFile); break;
+        default:
+            finished(false, tr("Could not identify a readable seismic file."));
+            return;
+        }
+        input->setFname(path);
+        input->setActive(true);
+        if (!input->Active() || input->Nt() < 1 || input->Ns() < 1 || input->Si() <= 0) {
+            finished(false, tr("Could not open the seismic data."));
+            return;
+        }
+
+        if (!original || !original->Active()) {
+            input.reset();
+            curFileName = path;
+            OpenSeisFile(type, false);
+            original = seisSrc.Sfile();
+            useCurrent = true;
+            fitAxesToViewport();
+        } else {
+            input->setDly(ui->ckDly->isChecked());
+            connect(input.get(), &SeisFile::execProc, this, &MainWindow::execProc,
+                    Qt::DirectConnection);
+            seisSrc.setSfile(input.get());
+        }
+    }
+
+    QImage image;
+    SeisSectionCaptureSnapshot snapshot;
+    const QString error = prepareScreenshot(options.dpi, image, snapshot);
+    double firstTrace = 0, lastTrace = 0, firstTime = 0, lastTime = 0;
+    if (error.isEmpty()) {
+        const QRect &area = snapshot.visibleRect;
+        firstTrace = seisSrc.Tx(seisSct.pix2x(area.left()));
+        lastTrace = seisSrc.Tx(seisSct.pix2x(area.right()));
+        firstTime = seisSct.pix2y(area.top());
+        lastTime = seisSct.pix2y(area.bottom());
+    }
+    if (!useCurrent) {
+        seisSrc.setSfile(original);
+        snapshot.selectedTrace = -1;
+    }
+    if (!error.isEmpty()) {
+        finished(false, error);
+        return;
+    }
+
+    using Fields = BatchScreenshotOptions;
+    const auto fields = options.nameFields;
+    QStringList parts = {QFileInfo(path).completeBaseName()};
+    if (fields.testFlag(Fields::ViewRange)) {
+        parts.append(QString("tr%1-%2_t%3-%4ms")
+                         .arg(qRound(qMin(firstTrace, lastTrace)) + 1)
+                         .arg(qRound(qMax(firstTrace, lastTrace)) + 1)
+                         .arg(QString::number(qMin(firstTime, lastTime) * 1000, 'g', 8))
+                         .arg(QString::number(qMax(firstTime, lastTime) * 1000, 'g', 8)));
+    }
+    if (fields.testFlag(Fields::Filter)) {
+        parts.append(ui->ckFilt->isChecked()
+                         ? QString("filt_%1_%2_%3_%4Hz").arg(_f1).arg(_f2).arg(_f3).arg(_f4)
+                         : QString("filt_off"));
+    }
+    if (fields.testFlag(Fields::Display)) {
+        if (ui->ckWiggle->isChecked()) {
+            if (ui->rbNon->isChecked())
+                parts.append("wiggle_non");
+            else if (ui->rbNeg->isChecked())
+                parts.append("wiggle_neg");
+            else
+                parts.append("wiggle");
+        }
+        if (ui->ckGray->isChecked())
+            parts.append("gray");
+        if (ui->ckColor->isChecked())
+            parts.append("color");
+    }
+    if (fields.testFlag(Fields::Gain))
+        parts.append(ui->ckAgc->isChecked() ? QString("agc_%1ms").arg(_agcw) : "agc_off");
+    if (fields.testFlag(Fields::Normalize))
+        parts.append(ui->ckNorm->isChecked() ? "norm" : "norm_off");
+    if (fields.testFlag(Fields::Delay))
+        parts.append(ui->ckDly->isChecked() ? "dly" : "dly_off");
+    if (fields.testFlag(Fields::TimeLines))
+        parts.append(ui->ckTimLines->isChecked() ? "timeline" : "timeline_off");
+    if (fields.testFlag(Fields::Timestamp))
+        parts.append(options.timestamp);
+    if (fields.testFlag(Fields::Dpi))
+        parts.append(QString("%1dpi").arg(options.dpi));
+
+    const QString outputPath = uniqueScreenshotPath(
+        options.directory, parts.join('_') + '.' + QString::fromLatin1(options.format));
+    startScreenshotExport(image, snapshot, outputPath, options.format, useCurrent, finished);
+}
+
+void MainWindow::startScreenshotExport(
+    const QImage &image, const SeisSectionCaptureSnapshot &snapshot,
+    const QString &path, const QByteArray &format, bool includeOverlays,
+    const std::function<void(bool, const QString &)> &finished)
+{
+    m_exportThread = new QThread(this);
+    m_exportCancelFlag = std::make_shared<std::atomic<bool>>(false);
+    const QRect selectionRect = includeOverlays
+                                    ? seisScrl->selectionRectangle(ui->seisFrame)
+                                    : QRect();
+    auto *worker = new ImageExportWorker(image, snapshot, path, selectionRect,
+                                        seisScrl->selectionColor(), format,
+                                        m_exportCancelFlag);
+    if (includeOverlays && velocityDialog && velocityDialog->hasCurves()) {
+        QPicture overlay;
+        QPainter painter(&overlay);
+        painter.scale(snapshot.captureScaleX, snapshot.captureScaleY);
+        painter.translate(seisView.mapTo(ui->seisFrame, QPoint()));
+        paintVelocityOverlay(painter);
+        painter.end();
+        worker->setOverlay(overlay);
+    }
+    worker->moveToThread(m_exportThread);
+
+    connect(m_exportThread, &QThread::started, worker, &ImageExportWorker::process);
+    connect(worker, &ImageExportWorker::finished, m_exportThread, &QThread::quit,
+            Qt::DirectConnection);
+    connect(m_exportThread, &QThread::finished, worker, &QObject::deleteLater);
+    connect(m_exportThread, &QThread::finished, m_exportThread, &QObject::deleteLater);
+    if (m_exportInProgress) {
+        connect(worker, &ImageExportWorker::exportProgress,
+                m_exportStatus, &QLabel::setText);
+    }
+    m_exportWorkerCanceled = false;
+    m_exportWorkerError.clear();
+    connect(worker, &ImageExportWorker::exportFinished, this,
+            [this](bool canceled, bool succeeded, const QString &error) {
+                m_exportWorkerCanceled = canceled;
+                m_exportWorkerError = succeeded || canceled ? QString()
+                    : error.isEmpty() ? tr("The image could not be saved.") : error;
+            });
+    connect(m_exportThread, &QThread::finished, this, [this, finished]() {
+        m_exportThread = nullptr;
+        m_exportCancelFlag.reset();
+        finished(m_exportWorkerCanceled, m_exportWorkerError);
+    });
+    m_exportThread->start();
+}
+
+void MainWindow::on_captureBtn_clicked()
+{
+    if (m_batchScreenshotRunning)
+        return;
+    if (!m_batchScreenshotSettings.enabled) {
+        captureCurrentView(0);
+        return;
+    }
+    if (m_exportInProgress) {
+        showScreenshotToast(this, tr("Export in progress"),
+                            tr("Wait for the current image export to finish."),
+                            ToastPreset::INFORMATION);
+        return;
+    }
+    runBatchScreenshots(m_batchScreenshotSettings.files,
+                        m_batchScreenshotSettings.options, this);
 }
 
 void MainWindow::on_exportHiResBtn_pressed()
 {
+    if (m_batchScreenshotRunning)
+        return;
     if (m_exportInProgress) {
         m_exportCancellationRequested = true;
-        if (m_exportWorker)
-            m_exportWorker->requestCancel();
+        if (m_exportCancelFlag)
+            m_exportCancelFlag->store(true);
         m_exportStatus->setText(tr("Cancelling export..."));
         return;
     }
@@ -3594,20 +3900,10 @@ void MainWindow::finishHighResolutionExport()
     }
 }
 
-void MainWindow::captureCurrentView(int requestedDpi)
+QString MainWindow::prepareScreenshot(int requestedDpi, QImage &image,
+                                      SeisSectionCaptureSnapshot &snapshot)
 {
     const bool exportHighResolution = requestedDpi > 0;
-    SeisFile *file = seisSrc.Sfile();
-    if (!file || !file->Active()) {
-        if (exportHighResolution)
-            finishHighResolutionExport();
-        showScreenshotToast(
-            this, tr("Screenshot unavailable"),
-            tr("Open a seismic data file before capturing."),
-            ToastPreset::WARNING);
-        return;
-    }
-
     const qreal captureScaleX =
         exportHighResolution
             ? static_cast<qreal>(requestedDpi) / timeView.dpiX()
@@ -3631,27 +3927,19 @@ void MainWindow::captureCurrentView(int requestedDpi)
     const QSize captureSize(
         qMax(1, qRound(captureRect.width() * captureScaleX)),
         qMax(1, qRound(captureRect.height() * captureScaleY)));
-    QImage capturedImage(captureSize, QImage::Format_RGB32);
-    if (capturedImage.isNull()) {
-        if (exportHighResolution)
-            finishHighResolutionExport();
-        showScreenshotToast(
-            this, tr("Screenshot failed"),
-            tr("Could not capture the visible seismic area."),
-            ToastPreset::ERROR_NOTIFICATION);
-        return;
-    }
-    capturedImage.fill(ui->seisFrame->palette().color(QPalette::Window));
-    capturedImage.setDotsPerMeterX(
+    image = QImage(captureSize, QImage::Format_RGB32);
+    if (image.isNull())
+        return tr("Could not capture the visible seismic area.");
+
+    image.fill(ui->seisFrame->palette().color(QPalette::Window));
+    image.setDotsPerMeterX(
         qRound(captureDpiX * GfxStyle::MillimetersPerMeter /
                GfxStyle::MillimetersPerInch));
-    capturedImage.setDotsPerMeterY(
+    image.setDotsPerMeterY(
         qRound(captureDpiY * GfxStyle::MillimetersPerMeter /
                GfxStyle::MillimetersPerInch));
 
-    SeisSectionCaptureSnapshot seismicSnapshot;
     if (exportHighResolution) {
-        m_exportStatus->setText(tr("Preparing seismic data for rendering..."));
         const QPoint scrollOffset(
             seisScrl->horizontalScrollBar()->value(),
             seisScrl->verticalScrollBar()->value());
@@ -3660,20 +3948,14 @@ void MainWindow::captureCurrentView(int requestedDpi)
                 .intersected(seisView.rect());
         const QPoint targetPosition =
             seisView.mapTo(ui->seisFrame, visibleSeismicRect.topLeft());
-        if (!seisSct.createCaptureSnapshot(
-                visibleSeismicRect, targetPosition, captureScaleX,
-                captureScaleY,
-                &seismicSnapshot)) {
-            finishHighResolutionExport();
-            showScreenshotToast(
-                this, tr("Screenshot failed"),
-                tr("Could not prepare the seismic data for export."),
-                ToastPreset::ERROR_NOTIFICATION);
-            return;
+        if (!seisSct.createCaptureSnapshot(visibleSeismicRect, targetPosition,
+                                           captureScaleX, captureScaleY,
+                                           &snapshot)) {
+            return tr("Could not prepare the seismic data for export.");
         }
     }
 
-    QPainter capturePainter(&capturedImage);
+    QPainter capturePainter(&image);
     capturePainter.scale(captureScaleX, captureScaleY);
     QList<GfxView *> captureViews = {
         &timeView, &timeRightView, &hdrsView,
@@ -3695,6 +3977,36 @@ void MainWindow::captureCurrentView(int requestedDpi)
             view->setCaptureScale(0);
             view->update();
         }
+    }
+
+    return {};
+}
+
+void MainWindow::captureCurrentView(int requestedDpi)
+{
+    const bool exportHighResolution = requestedDpi > 0;
+    SeisFile *file = seisSrc.Sfile();
+    if (!file || !file->Active()) {
+        if (exportHighResolution)
+            finishHighResolutionExport();
+        showScreenshotToast(this, tr("Screenshot unavailable"),
+                            tr("Open a seismic data file before capturing."),
+                            ToastPreset::WARNING);
+        return;
+    }
+
+    if (exportHighResolution)
+        m_exportStatus->setText(tr("Preparing seismic data for rendering..."));
+    QImage capturedImage;
+    SeisSectionCaptureSnapshot seismicSnapshot;
+    const QString preparationError =
+        prepareScreenshot(requestedDpi, capturedImage, seismicSnapshot);
+    if (!preparationError.isEmpty()) {
+        if (exportHighResolution)
+            finishHighResolutionExport();
+        showScreenshotToast(this, tr("Screenshot failed"), preparationError,
+                            ToastPreset::ERROR_NOTIFICATION);
+        return;
     }
 
     const int horizontalOffset = seisScrl->horizontalScrollBar()->value();
@@ -3748,15 +4060,8 @@ void MainWindow::captureCurrentView(int requestedDpi)
         captureFileName += QString("_%1").arg(requestedDpi);
     captureFileName += ".png";
 
-    const QDir outputDirectory(fileInfo.absolutePath());
-    QString outputPath = outputDirectory.filePath(captureFileName);
-    const QFileInfo captureFileInfo(outputPath);
-    const QString suffix = captureFileInfo.suffix();
-    const QString baseName = captureFileInfo.completeBaseName();
-    for (int number = 1; QFile::exists(outputPath); ++number) {
-        outputPath = outputDirectory.filePath(
-            QString("%1_%2.%3").arg(baseName).arg(number).arg(suffix));
-    }
+    const QString outputPath =
+        uniqueScreenshotPath(fileInfo.absolutePath(), captureFileName);
 
     if (exportHighResolution) {
         if (m_exportCancellationRequested) {
@@ -3769,82 +4074,30 @@ void MainWindow::captureCurrentView(int requestedDpi)
             return;
         }
 
-        m_exportStatus->setText(
-            tr("Starting high-resolution image worker..."));
-        const QRect selectionRect =
-            seisScrl->selectionRectangle(ui->seisFrame);
-        m_exportThread = new QThread(this);
-        m_exportWorker = new ImageExportWorker(
-            capturedImage, seismicSnapshot, outputPath, selectionRect,
-            seisScrl->selectionColor());
-        if (velocityDialog && velocityDialog->hasCurves()) {
-            QPicture overlay;
-            QPainter painter(&overlay);
-            painter.scale(captureScaleX, captureScaleY);
-            painter.translate(seisView.mapTo(ui->seisFrame, QPoint()) -
-                              captureRect.topLeft());
-            paintVelocityOverlay(painter);
-            painter.end();
-            m_exportWorker->setOverlay(overlay);
-        }
-        m_exportWorker->moveToThread(m_exportThread);
-
-        connect(m_exportThread, SIGNAL(started()), m_exportWorker,
-                SLOT(process()));
-        connect(m_exportWorker, SIGNAL(finished()), m_exportThread,
-                SLOT(quit()));
-        connect(m_exportWorker, SIGNAL(finished()), m_exportWorker,
-                SLOT(deleteLater()));
-        connect(m_exportThread, SIGNAL(finished()), m_exportThread,
-                SLOT(deleteLater()));
-        connect(m_exportWorker, &ImageExportWorker::exportProgress, this,
-                [this](const QString &message) {
-                    m_exportStatus->setText(message);
-                });
-        connect(m_exportWorker, &ImageExportWorker::exportFinished, this,
-                [this](bool canceled, bool succeeded, const QString &error) {
-                    m_exportWorkerCanceled = canceled;
-                    m_exportWorkerSucceeded = succeeded;
-                    m_exportWorkerError = error;
-                    m_exportWorker = nullptr;
-                });
-        connect(m_exportThread, &QThread::finished, this,
-                [this, outputPath]() {
-                    const bool canceled = m_exportWorkerCanceled;
-                    const bool succeeded = m_exportWorkerSucceeded;
-                    const QString error = m_exportWorkerError;
-                    m_exportThread = nullptr;
-                    m_exportWorker = nullptr;
-                    finishHighResolutionExport();
-
-                    if (m_closeAfterExport)
-                        return;
-                    if (canceled) {
-                        showScreenshotToast(
-                            this, tr("Export cancelled"),
-                            tr("The image was not saved."),
-                            ToastPreset::INFORMATION);
-                        return;
-                    }
-                    if (!succeeded) {
-                        showScreenshotToast(
-                            this, tr("Screenshot failed"),
-                            tr("Could not save the screenshot to %1: %2")
-                                .arg(outputPath, error),
-                            ToastPreset::ERROR_NOTIFICATION);
-                        return;
-                    }
-
+        startScreenshotExport(
+            capturedImage, seismicSnapshot, outputPath, "png", true,
+            [this, outputPath](bool canceled, const QString &error) {
+                finishHighResolutionExport();
+                if (m_closeAfterExport)
+                    return;
+                if (canceled) {
+                    showScreenshotToast(this, tr("Export cancelled"),
+                                        tr("The image was not saved."),
+                                        ToastPreset::INFORMATION);
+                } else if (!error.isEmpty()) {
+                    showScreenshotToast(
+                        this, tr("Screenshot failed"),
+                        tr("Could not save the screenshot to %1: %2")
+                            .arg(outputPath, error),
+                        ToastPreset::ERROR_NOTIFICATION);
+                } else {
                     showScreenshotToast(
                         this, tr("Image exported"),
                         tr("Image exported to %1")
                             .arg(QDir::toNativeSeparators(outputPath)),
                         ToastPreset::SUCCESS);
-                });
-        m_exportWorkerCanceled = false;
-        m_exportWorkerSucceeded = false;
-        m_exportWorkerError.clear();
-        m_exportThread->start();
+                }
+            });
         return;
     }
 

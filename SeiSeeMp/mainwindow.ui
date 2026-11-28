@@ -4138,6 +4138,7 @@
     </widget>
     <addaction name="actionAxes_Setup"/>
     <addaction name="menu_Export_DPI"/>
+    <addaction name="actionBatch_Screenshots"/>
    </widget>
    <widget class="QMenu" name="menuProcessing">
     <property name="title">
@@ -4201,6 +4202,11 @@
   <action name="actionAbout">
    <property name="text">
     <string>About</string>
+   </property>
+  </action>
+  <action name="actionBatch_Screenshots">
+   <property name="text">
+    <string>Batch Screenshots…</string>
    </property>
   </action>
   <action name="actionAxes_Setup">
