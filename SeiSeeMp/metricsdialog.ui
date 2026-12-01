@@ -130,6 +130,9 @@
            <layout class="QVBoxLayout" name="verticalLayout_trace">
             <item>
              <widget class="CustomCheckBox" name="ckTrAll">
+              <property name="toolTip">
+               <string>Compare all trace numbers shared by both files in Calculation mode.</string>
+              </property>
               <property name="text">
                <string>All Traces</string>
               </property>
@@ -183,6 +186,9 @@
            <layout class="QVBoxLayout" name="verticalLayout_time">
             <item>
              <widget class="CustomCheckBox" name="ckTmAll">
+              <property name="toolTip">
+               <string>Compare the full time range shared by both files in Calculation mode.</string>
+              </property>
               <property name="text">
                <string>Whole Trace</string>
               </property>
@@ -366,6 +372,19 @@
       </widget>
      </item>
     </layout>
+   </item>
+   <item>
+    <widget class="QLabel" name="dimensionWarning">
+     <property name="styleSheet">
+      <string notr="true">QLabel { background-color: #fff4d6; color: #654400; border: 1px solid #d9ac50; border-radius: 4px; padding: 5px 8px; }</string>
+     </property>
+     <property name="textFormat">
+      <enum>Qt::PlainText</enum>
+     </property>
+     <property name="wordWrap">
+      <bool>true</bool>
+     </property>
+    </widget>
    </item>
    <item>
     <widget class="QProgressBar" name="progressBar">
