@@ -953,8 +953,8 @@ MetricsWorker::MetricsWorker(SeisFile* sf1,
                              int     trmin,
                              int     trmax,
                              int     trstp,
-                             int     tmmin,
-                             int     tmmax,
+                             double  tmmin,
+                             double  tmmax,
                              bool    calcPSNR,
                              bool    calcSSIM,
                              bool    calcMSE,
@@ -967,11 +967,8 @@ MetricsWorker::MetricsWorker(SeisFile* sf1,
     m_sf2 = sf2;
     m_isCalculation = isCalculation;
 
-    // DiffWorker 里是 ms -> sample index
-    // tmmin/tmmax 输入单位是 ms，这里转换为采样点下标
-    // 注意：tmmax 我也做成“右开区间”，方便循环
-    m_tmmin = int((double)tmmin / (m_sf1->Si() * 1000.0));
-    m_tmmax = int((double)tmmax / (m_sf1->Si() * 1000.0)) + 1;
+    m_timeMinMs = tmmin;
+    m_timeMaxMs = tmmax;
 
     m_trmin = trmin;
     m_trmax = trmax;
@@ -982,6 +979,16 @@ MetricsWorker::MetricsWorker(SeisFile* sf1,
     m_calcSNR  = calcSNR;
     m_calcTPRS = calcTPRS;
 
+}
+
+QString MetricsWorker::dimensionWarning(SeisFile* signal, SeisFile* noisy)
+{
+    if (signal->Nt() == noisy->Nt() && signal->Ns() == noisy->Ns())
+        return QString();
+    return tr("Warning: File dimensions differ (signal: %1 traces, %2 samples per trace; "
+              "noisy: %3 traces, %4 samples per trace). "
+              "Use the shared range and verify that the traces align by number.")
+        .arg(signal->Nt()).arg(signal->Ns()).arg(noisy->Nt()).arg(noisy->Ns());
 }
 
 double MetricsWorker::safe_log10(double x)
@@ -1084,6 +1091,15 @@ void MetricsWorker::process()
         return;
     }
 
+    int sampleCount = m_sf1->Ns();
+    int traceCount = m_sf1->Nt();
+    const double intervalMs = m_sf1->Si() * 1000.0;
+    if (!std::isfinite(intervalMs) || intervalMs <= 0) {
+        emit efin(tr("The sample interval must be positive."));
+        emit finished();
+        return;
+    }
+
     if (m_isCalculation)
     {
         if (!m_sf2 || !m_sf2->Active())
@@ -1094,41 +1110,47 @@ void MetricsWorker::process()
             return;
         }
 
-        if (m_sf1->Nt() != m_sf2->Nt())
-        {
-            mess = "Traces must be same for synthetic metrics.";
-            emit efin(mess);
+        if (!qFuzzyCompare(m_sf1->Si(), m_sf2->Si())) {
+            emit efin(tr("The two files must have the same sample interval."));
             emit finished();
             return;
         }
-        if (m_sf1->Ns() != m_sf2->Ns())
-        {
-            mess = "Samples must be same for synthetic metrics.";
-            emit efin(mess);
-            emit finished();
-            return;
-        }
+        sampleCount = qMin(sampleCount, m_sf2->Ns());
+        traceCount = qMin(traceCount, m_sf2->Nt());
     }
 
-    int Ns = m_sf1->Ns();
-    m_tmmin = std::max(0, m_tmmin);
-    m_tmmax = std::min(Ns, m_tmmax);
-    if (m_tmmax <= m_tmmin)
-    {
+    const double lastTimeMs = (sampleCount - 1) * intervalMs;
+    if (sampleCount < 1 || !std::isfinite(m_timeMinMs) || !std::isfinite(m_timeMaxMs)
+            || m_timeMinMs > m_timeMaxMs || m_timeMaxMs < 0
+            || (m_timeMinMs > lastTimeMs && !qFuzzyCompare(m_timeMinMs, lastTimeMs))
+            || (m_isCalculation && (m_timeMinMs < 0
+                || (m_timeMaxMs > lastTimeMs && !qFuzzyCompare(m_timeMaxMs, lastTimeMs))))) {
         mess = "Time window is invalid.";
         emit efin(mess);
         emit finished();
         return;
     }
 
+    const auto sampleIndex = [intervalMs, lastTimeMs](double timeMs) {
+        const double index = qBound(0.0, timeMs, lastTimeMs) / intervalMs;
+        const double nearest = std::round(index);
+        return int(qFuzzyCompare(index, nearest) ? nearest : std::floor(index));
+    };
+    m_tmmin = sampleIndex(m_timeMinMs);
+    m_tmmax = sampleIndex(m_timeMaxMs) + 1;
+
     if (m_calcTPRS && m_tmmax - m_tmmin > 2 * PFA_MAX) {
         emit efin("TPRS time window exceeds the libCwp FFT length limit. Select a shorter time range.");
         emit finished();
         return;
     }
-    long long Nt = m_sf1->Nt();
+    if (m_isCalculation && (m_trmin < 0 || m_trmax > traceCount)) {
+        emit efin(tr("Trace range is outside the shared range."));
+        emit finished();
+        return;
+    }
     m_trmin = std::max(0, m_trmin);
-    m_trmax = std::min((int)Nt, m_trmax);
+    m_trmax = qMin(traceCount, m_trmax);
     if (m_trmax <= m_trmin)
     {
         mess = "Trace range is invalid.";
@@ -1232,6 +1254,9 @@ void MetricsWorker::process()
         out += QString("Signal file: %1\nNoisy file: %2\n")
             .arg(QString::fromLocal8Bit(m_sf1->Fname().c_str()))
             .arg(QString::fromLocal8Bit(m_sf2->Fname().c_str()));
+        const QString warning = dimensionWarning(m_sf1, m_sf2);
+        if (!warning.isEmpty())
+            out += warning + '\n';
         out += QString("Trace range: [%1, %2), step=%3\n").arg(m_trmin).arg(m_trmax).arg(inc);
         out += QString("Time samples: [%1, %2)\n").arg(m_tmmin).arg(m_tmmax);
         out += QString("Total traces used: %1\n").arg(total_traces);

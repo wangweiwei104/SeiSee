@@ -294,14 +294,15 @@ class MetricsWorker : public Worker
 
 public:
     static double snrFromTprs(double tprs);
+    static QString dimensionWarning(SeisFile* signal, SeisFile* noisy);
     MetricsWorker(SeisFile* sf1,
                   SeisFile* sf2,
                   bool    isCalculation,
                   int     trmin,
                   int     trmax,
                   int     trstp,
-                  int     tmmin,
-                  int     tmmax,
+                  double  tmmin,
+                  double  tmmax,
                   bool    calcPSNR,
                   bool    calcSSIM,
                   bool    calcMSE,
@@ -324,6 +325,8 @@ private:
     int       m_trmin;       // 道范围
     int       m_trmax;
     int       m_trstp;
+    double    m_timeMinMs;
+    double    m_timeMaxMs;
     int       m_tmmin;       // 时间范围（采样点索引）
     int       m_tmmax;
     bool      m_calcPSNR;

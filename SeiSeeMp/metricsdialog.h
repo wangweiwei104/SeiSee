@@ -74,6 +74,7 @@ private:
     void ShowProgress(QString mes, int pers);
     void UpdateUIMode();
     int  ReadTxt(QLineEdit* edt, bool& ok);
+    SeisFile* openedNoisyFile() const;
 
     bool openNoisyFile();
     void chooseNoisyFile();

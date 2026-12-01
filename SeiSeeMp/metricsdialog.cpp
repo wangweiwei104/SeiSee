@@ -16,6 +16,7 @@
 #include <QIntValidator>
 #include <QSignalBlocker>
 #include <QFileInfo>
+#include <cmath>
 #include "Toast.h"
 
 namespace {
@@ -38,6 +39,7 @@ MetricsDialog::MetricsDialog(QWidget *parent) :
     ui(new Ui::MetricsDialog)
 {
     ui->setupUi(this);
+    ui->dimensionWarning->hide();
     running = false;
     stopRequested = false;
     sf = nullptr;
@@ -226,6 +228,7 @@ void MetricsDialog::on_btnCalculate_clicked()
     }
 
     if (!openNoisyFile()) return;
+    FillLimits();
     SeisFile* primary = primaryFile();
     if(!primary || !primary->Active())
     {
@@ -258,23 +261,8 @@ void MetricsDialog::on_btnCalculate_clicked()
             return;
         }
 
-        if (!qFuzzyCompare(primary->Si(), sf2->Si())) {
+        if (!(primary->Si() > 0) || !qFuzzyCompare(primary->Si(), sf2->Si())) {
             showMessage( tr("Metrics"), tr("The two files must have the same sample interval."));
-            return;
-        }
-
-        if(primary->Ns() != sf2->Ns())
-        {
-            showMessage( "Error",
-                QString("Samples must be same! Primary: %1, Secondary: %2")
-                .arg(primary->Ns()).arg(sf2->Ns()));
-            return;
-        }
-        if(primary->Nt() != sf2->Nt())
-        {
-            showMessage( "Error",
-                QString("Traces must be same! Primary: %1, Secondary: %2")
-                .arg(primary->Nt()).arg(sf2->Nt()));
             return;
         }
     }
@@ -292,16 +280,26 @@ void MetricsDialog::on_btnCalculate_clicked()
     }
 
     bool ok = true;
-    int tmmin = ReadTxt(ui->edTmMin, ok);
-    int tmmax = ReadTxt(ui->edTmMax, ok);
-    int trmin = ReadTxt(ui->edTrMin, ok) - 1;
-    int trmax = ReadTxt(ui->edTrMax, ok);
-    int trstp = ReadTxt(ui->edTrStp, ok);
+    const int maxTrace = isCalculation ? qMin(primary->Nt(), sf2->Nt()) : primary->Nt();
+    const int trmin = ReadTxt(ui->edTrMin, ok);
+    const int trmax = ReadTxt(ui->edTrMax, ok);
+    const int trstp = ReadTxt(ui->edTrStp, ok);
+    if (!ok || trmin < 1 || trmax < trmin || trmax > maxTrace || trstp < 1) {
+        showMessage(tr("Error"), tr("Select traces between 1 and %1 and a step of at least 1.").arg(maxTrace));
+        return;
+    }
 
-    if(!ok || trmin < 0 || trmax > primary->Nt() || trmax <= trmin || trstp < 1
-       || tmmin > tmmax || tmmin < int(primary->Tmin()*1000) || tmmax > int(primary->Tmax()*1000))
-    {
-        ui->edMess->setText(tr("Invalid range. Use valid trace/time limits and a trace step of at least 1."));
+    const double minTime = 1000 * primary->Tmin();
+    const double maxTime = 1000 * (isCalculation ? qMin(primary->Tmax(), sf2->Tmax()) : primary->Tmax());
+    bool minTimeOk = true, maxTimeOk = true;
+    const bool wholeTrace = ui->ckTmAll->isChecked();
+    const double tmmin = wholeTrace ? minTime : ui->edTmMin->text().toDouble(&minTimeOk);
+    const double tmmax = wholeTrace ? maxTime : ui->edTmMax->text().toDouble(&maxTimeOk);
+    if (!minTimeOk || !maxTimeOk || !std::isfinite(tmmin) || !std::isfinite(tmmax)
+            || tmmin > tmmax || tmmin < minTime
+            || (tmmax > maxTime && !qFuzzyCompare(tmmax, maxTime))) {
+        showMessage(tr("Error"), tr("Select a time range between %1 and %2 ms.")
+                    .arg(minTime, 0, 'g', 15).arg(maxTime, 0, 'g', 15));
         return;
     }
 
@@ -318,7 +316,7 @@ void MetricsDialog::on_btnCalculate_clicked()
     completionMessage.clear();
     MetricsWorker* worker = new MetricsWorker(
         primary, sf2, isCalculation,
-        trmin, trmax, trstp,
+        trmin - 1, trmax, trstp,
         tmmin, tmmax,
         calcPSNR, calcSSIM, calcMSE, calcSNR, calcTPRS);
 
@@ -354,7 +352,7 @@ bool MetricsDialog::openNoisyFile()
         showMessage(tr("Metrics"), tr("Please select a readable noisy file."));
         return false;
     }
-    if (sf2 && sf2->Active() && QDir::cleanPath(QString::fromLocal8Bit(sf2->Fname().c_str())) == QDir::cleanPath(path))
+    if (openedNoisyFile())
         return true;
     const int type = signalFile && QFileInfo(path).canonicalFilePath() == QFileInfo(fname).canonicalFilePath()
         ? signalFile->typeIdx() : 1;
@@ -371,7 +369,6 @@ bool MetricsDialog::openNoisyFile()
     delete sf2;
     sf2 = selected;
     fname2 = QDir::cleanPath(path);
-    FillLimits();
     return true;
 }
 
@@ -396,7 +393,15 @@ void MetricsDialog::on_btnOpenFile1_clicked()
 
 SeisFile* MetricsDialog::primaryFile() const
 {
-    return ui->rbCalculation->isChecked() ? signalFile : sf2;
+    return ui->rbCalculation->isChecked() ? signalFile : openedNoisyFile();
+}
+
+SeisFile* MetricsDialog::openedNoisyFile() const
+{
+    if (!sf2 || !sf2->Active())
+        return nullptr;
+    const QString openedPath = QString::fromLocal8Bit(sf2->Fname().c_str());
+    return QDir::cleanPath(openedPath) == QDir::cleanPath(fname2.trimmed()) ? sf2 : nullptr;
 }
 
 void MetricsDialog::on_pathFile1_textChanged(const QString &path)
@@ -478,23 +483,27 @@ void MetricsDialog::on_pathFile2_textChanged(const QString &path)
     ui->pathFile2->setToolTip(path);
     if (running) return;
     fname2 = path;
+    ui->dimensionWarning->hide();
     resetResults();
 }
 
 void MetricsDialog::FillLimits()
 {
     SeisFile* primary = primaryFile();
-    if(!primary || !primary->Active()) return;
+    SeisFile* comparison = ui->rbCalculation->isChecked() ? openedNoisyFile() : nullptr;
+    const QString warning = primary && comparison ? MetricsWorker::dimensionWarning(primary, comparison) : QString();
+    ui->dimensionWarning->setText(warning);
+    ui->dimensionWarning->setVisible(!warning.isEmpty());
+    if (!primary || !primary->Active()) return;
 
-    int tm1 = primary->Tmin() * 1000;
-    int tm2 = primary->Tmax() * 1000;
-    int tr1 = 1;
-    int tr2 = primary->Nt();
+    const double tm1 = 1000 * primary->Tmin();
+    const double tm2 = 1000 * (comparison ? qMin(primary->Tmax(), comparison->Tmax()) : primary->Tmax());
+    const int tr2 = comparison ? qMin(primary->Nt(), comparison->Nt()) : primary->Nt();
 
     if(ui->ckTmAll->isChecked())
     {
-        ui->edTmMin->setText(QString::number(tm1));
-        ui->edTmMax->setText(QString::number(tm2));
+        ui->edTmMin->setText(QString::number(tm1, 'g', 15));
+        ui->edTmMax->setText(QString::number(tm2, 'g', 15));
         ui->edTmMin->setEnabled(false);
         ui->edTmMax->setEnabled(false);
     }
@@ -506,7 +515,7 @@ void MetricsDialog::FillLimits()
 
     if(ui->ckTrAll->isChecked())
     {
-        ui->edTrMin->setText(QString::number(tr1));
+        ui->edTrMin->setText("1");
         ui->edTrMax->setText(QString::number(tr2));
         ui->edTrStp->setText("1");
         ui->edTrMin->setEnabled(false);
