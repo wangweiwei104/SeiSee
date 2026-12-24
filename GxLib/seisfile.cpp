@@ -1,5 +1,7 @@
 #include "seisfile.h"
 #include "gfxsrcfile.h"
+#include <memory>
+#include <vector>
 
 
 
@@ -686,84 +688,66 @@ int SeisFile::ThCount()
 byte *SeisFile::MakeTrace(int &len, long long ntr, int swap, int frmt, int t1,
                           int t2, bool isProc)
 {
-    int cnt;
-    int hfrm;
-    int hpos;
+    len = 0;
+    if (t1 < 0 || t2 > _Ns || t1 >= t2 || (frmt != 1 && frmt != 5))
+        return nullptr;
+    byte *raw = nullptr;
+    const int bytes = ReadRawTrace(raw, ntr, false);
+    std::unique_ptr<byte[]> input(raw);
+    if (!raw || bytes != _trl)
+        return nullptr;
 
-    int out_Ns = t2 - t1;
+    const int ns = t2 - t1;
+    len = 240 + 4 * ns;
+    const bool sameHeader = _hlen == 240 && swap == _swap;
+    const bool sameSamples = sameHeader && _Format == frmt && !isProc;
+    if (sameSamples && ns == _Ns && ui2(raw, 115, swap) == ns)
+        return input.release();
 
-    len = TrcLen(240, frmt, out_Ns);
-    byte *obuf = new byte[len];
-    /*
-        if(_swap==swap && _Format==frmt)
-        {
-            cnt = ReadRawTrace(obuf, ntr, false);
-            return obuf;
-        }
-    */
-    byte *ibuf = new byte[_trl];
-
-    cnt = ReadRawTrace(ibuf, ntr, false);
-
-    int i;
-    float v;
-
-    TrHdrDefList *OutHdrList = &TraceHdrsSet[1];
-
-    memset(obuf, 0, 240);
-
-    for (i = 0; i < HdrDefList->count(); i++) {
-        QString name = HdrDefList->item(i)->name;
-
-        int oidx = OutHdrList->index(name);
-
-        if (oidx >= 0) {
-            TrHdrDef *ih = HdrDefList->item(name);
-
-            hfrm = ih->frmt;
-            hpos = ih->pos;
-
-            if (hfrm == 0)
-                v = ntr + 1;
-            else
-                v = iFmt(hfrm, ibuf, hpos, _swap);
-
-            TrHdrDef *oh = OutHdrList->item(oidx);
-            hfrm = oh->frmt;
-            hpos = oh->pos;
-
-            if (hfrm == 0)
+    std::unique_ptr<byte[]> output(new byte[len]);
+    byte *buf = output.get();
+    if (sameHeader) {
+        // Preserve all 240 bytes, including vendor fields and full-width IDs.
+        memcpy(buf, raw, 240);
+    } else {
+        memset(buf, 0, 240);
+        TrHdrDefList &target = TraceHdrsSet[1];
+        for (int i = 0; i < HdrDefList->count(); ++i) {
+            auto *in = HdrDefList->item(i);
+            auto *out = target.item(in->name);
+            if (!out || in->frmt <= 0 || out->frmt <= 0 ||
+                in->pos < 1 || in->pos > _hlen + 1 - in->frmt % 10 ||
+                out->pos < 1 || out->pos > 241 - out->frmt % 10)
                 continue;
-
-            sFmt(hfrm, obuf, hpos, v, swap);
+            if (in->frmt == out->frmt && in->frmt == 18) {
+                memcpy(buf + out->pos - 1, raw + in->pos - 1, 8);
+                if (swap != _swap)
+                    swap8(buf + out->pos - 1);
+            } else {
+                const double v = iFmt(in->frmt, raw, in->pos, _swap);
+                sFmt(out->frmt, buf, out->pos, v, swap);
+            }
         }
     }
-
-    TrHdrDef *oh = OutHdrList->item("NSMP");
-    hfrm = oh->frmt;
-    hpos = oh->pos;
-    sFmt(hfrm, obuf, hpos, out_Ns, swap);
-
-    float *dat = (float *)(obuf + 240);
-    float *datin = (float *)(ibuf + 240);
-    for (i = 0; i < _Ns; i++)
-        datin[i] = GetSample(i, ibuf);
-
-    if (isProc)
-        execProc(this, _Ns, _Si, datin);
-
-    for (i = 0; i < out_Ns; i++) {
-        //        v = GetSample(i,ibuf);
-
-        if (frmt == 5)
-            dat[i] = swapf4(datin[i + t1], swap);
-        else
-            dat[i] = ieee2ibm(datin[i + t1]);
+    si2(buf, 115, ns, swap);
+    if (sameSamples) {
+        memcpy(buf + 240, raw + 240 + 4 * t1, 4 * ns);
+    } else {
+        // Decode into separate storage. Short integer samples cannot be
+        // expanded in place. GetSample already applies the weighting factor.
+        std::vector<float> samples(_Ns);
+        for (int i = 0; i < _Ns; ++i)
+            samples[i] = GetSample(i, raw);
+        if (_hlen == 240)
+            si2(buf, 169, 0, swap);
+        if (isProc)
+            execProc(this, _Ns, _Si, samples.data());
+        float *data = reinterpret_cast<float *>(buf + 240);
+        for (int i = 0; i < ns; ++i)
+            data[i] = frmt == 5 ? swapf4(samples[t1 + i], swap)
+                                : ieee2ibm(samples[t1 + i]);
     }
-
-    delete[] ibuf;
-
-    return obuf;
+    return output.release();
 }
 
 float *SeisFile::GetTraceSample(int &len, long long ntr, int swap, int frmt,

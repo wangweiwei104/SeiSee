@@ -2,6 +2,8 @@
 #define WORKTHREAD_H
 
 #include <atomic>
+#include <limits>
+#include <memory>
 #include <vector>
 
 #ifdef _MSC_VER
@@ -179,14 +181,24 @@ public slots:
 };
 //---------------------------------------------------------------------------------------------
 
+struct TraceSortKey
+{
+    enum { MaxKeys = 5 };
+    int header = -1;
+    double from = -std::numeric_limits<double>::infinity();
+    double to = std::numeric_limits<double>::infinity();
+    bool descending = false;
+};
+
 class SaveAsWorker : public Worker
 {
     Q_OBJECT
 
 public:
     explicit SaveAsWorker(SeisFile *sf, QString outfn, QString selh, int trmin,
-                          int trmax, int trstp, int tmmin, int tmmax, int frmt,
-                          bool rev, bool isProc, QObject *parent = 0);
+                          int trmax, int trstp, int firstSample, int endSample,
+                          int frmt, bool rev, bool isProc,
+                          const QVector<TraceSortKey> &keys = {}, QObject *parent = 0);
 
 protected:
     SeisFile *m_sf;
@@ -202,12 +214,16 @@ protected:
     int m_frmt;
     bool m_rev;
     bool m_isProc;
-    QString m_error;
+    QVector<TraceSortKey> m_keys;
+    int m_written = 0;
 
     QString save();
+    QString writeTrace(QIODevice &out, int trace);
+    QString copySelected(QIODevice &out);
+    QString copySorted(QIODevice &out);
 
-    void CopyTrcByIdx(int outf);
-    void CopyTrcByHdr(int outf);
+signals:
+    void saved(int traceCount);
 
 public slots:
     virtual void process();

@@ -6,8 +6,8 @@
    <rect>
     <x>0</x>
     <y>0</y>
-    <width>661</width>
-    <height>550</height>
+    <width>960</width>
+    <height>752</height>
    </rect>
   </property>
   <property name="windowTitle">
@@ -31,7 +31,7 @@
       </property>
       <property name="maximumSize">
        <size>
-        <width>350</width>
+        <width>440</width>
         <height>16777215</height>
        </size>
       </property>
@@ -193,6 +193,11 @@
                </spacer>
               </item>
              </layout>
+            </widget>
+            <widget class="QWidget" name="tabHeaders">
+             <attribute name="title">
+              <string>By Trace Header</string>
+             </attribute>
             </widget>
             <widget class="QWidget" name="tab_2">
              <property name="autoFillBackground">
@@ -649,8 +654,8 @@
    </item>
    <item>
     <widget class="QLineEdit" name="edMess">
-     <property name="enabled">
-      <bool>false</bool>
+     <property name="readOnly">
+      <bool>true</bool>
      </property>
     </widget>
    </item>

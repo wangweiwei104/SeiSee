@@ -2,6 +2,8 @@
 #define SAVEASDIALOG_H
 
 #include <QDialog>
+#include <QComboBox>
+#include <QLineEdit>
 
 #include "mystringtable.h"
 
@@ -27,6 +29,8 @@ public:
     ~SaveAsDialog();
 
     void show();
+    void reject() override;
+    bool isSaving() const { return running; }
 
 private slots:
 
@@ -55,6 +59,20 @@ private slots:
 
 private:
     bool running;
+    struct SortRow {
+        QComboBox *key;
+        QLineEdit *from;
+        QLineEdit *to;
+        QComboBox *order;
+    };
+    SortRow sortRows[TraceSortKey::MaxKeys];
+    QLineEdit *sourceName;
+    QString lastSource;
+    void setupSortPage();
+    bool readSortKeys(QVector<TraceSortKey> &keys);
+    void setRunning(bool active);
+    int savedCount = 0;
+    bool stopping = false;
 
     MyStringTable hdrListGrid;
 

@@ -535,167 +535,141 @@ void ChangeThExprWorker::process()
 //---------------------------------------------------------------------------------------------
 
 SaveAsWorker::SaveAsWorker(SeisFile *sf, QString outfn, QString selh, int trmin,
-                           int trmax, int trstp, int tmmin, int tmmax, int frmt,
-                           bool rev, bool isProc, QObject *parent)
-    : Worker(parent)
+                           int trmax, int trstp, int firstSample, int endSample,
+                           int frmt, bool rev, bool isProc,
+                           const QVector<TraceSortKey> &keys, QObject *parent)
+    : Worker(parent), m_sf(sf), m_outfn(outfn), m_selh(selh),
+      m_selhi(sf->ThIdx(selh)), m_trmin(trmin), m_trmax(trmax), m_trstp(trstp),
+      m_tmmin(firstSample), m_tmmax(endSample), m_frmt(frmt), m_rev(rev),
+      m_isProc(isProc), m_keys(keys)
 {
-    m_sf = sf;
-    m_outfn = outfn;
-    m_selh = selh;
-    m_tmmin =
-        int((double)tmmin / (m_sf->Si() * 1000)); // unit: ms->sample index
-    m_tmmax =
-        int((double)tmmax / (m_sf->Si() * 1000)) + 1; // unit: ms->sample index
-    m_trmin = trmin;
-    m_trmax = trmax;
-    m_trstp = trstp;
-    m_frmt = frmt;
-    m_rev = rev;
-    m_isProc = isProc;
-
-    m_selhi = sf->ThIdx(m_selh);
 }
 
 void SaveAsWorker::process()
 {
-    QString mess;
-    char buf[3200];
-    char ebuf[3200];
-    int n, i, j;
-    int cnt;
-    int out_Ns = m_tmmax - m_tmmin;
-
-    QByteArray qtxt;
-    QString txthed;
-
-    BinHed binhed;
-
-    txthed = m_sf->TxtHed();
-
-    qtxt = txthed.toLocal8Bit();
-    char *s = qtxt.data();
-
-    //   if(m_sf->Active())
-    //   {
-    //    }
-
-    int outf = open_q(m_outfn, O_CREAT | O_TRUNC | O_WRONLY | O_BINARY, 0664);
-
-    if (outf < 0) {
-        mess = outputFileError(m_outfn);
-        goto END;
+    QString error;
+    try {
+        error = save();
+    } catch (const std::bad_alloc &) {
+        error = tr("Not enough memory to save the selected traces.");
     }
-
-    memset(buf, ' ', 3200);
-
-    for (i = j = n = 0; n < strlen(s); n++) {
-        char c = s[n];
-        if (c == '\n') {
-            i++;
-            j = 0;
-            continue;
-        } else {
-            if (j < 80 && i < 40) {
-                buf[i * 80 + j] = c;
-                j++;
-            }
-        }
-    }
-
-    asebdn(ebuf, buf, 3200);
-
-    writeOutput(outf, ebuf, 3200, m_outfn, &mess);
-
-    binhed.set(1, m_frmt, m_sf->binHed());
-    binhed.setVal(7, out_Ns);
-
-    if (mess.isEmpty())
-        writeOutput(outf, binhed.buf(), 400, m_outfn, &mess);
-
-    if (mess.isEmpty()) {
-        if (m_selhi == 0)
-            CopyTrcByIdx(outf);
-        else
-            CopyTrcByHdr(outf);
-        mess = m_error;
-    }
-
-    if (close(outf) != 0 && mess.isEmpty())
-        mess = outputCloseError(m_outfn);
-
-END:
-    emit efin(mess);
-    emit finished(); //!!!!
+    emit efin(error);
+    emit finished();
 }
 
-void SaveAsWorker::CopyTrcByIdx(int outf)
+QString SaveAsWorker::save()
 {
-    long long tidx;
-    long long tcount = m_sf->Nt();
-    int cnt;
-    byte *trbuf;
-    int pp = -1;
-    int pers;
+    const QFileInfo source(QString::fromLocal8Bit(m_sf->Fname().c_str()));
+    if (source == QFileInfo(m_outfn))
+        return tr("Choose a different file. The input file is open.");
+    if (!m_sf->Active() || m_sf->Nt() <= 0 || m_tmmin < 0 ||
+        m_tmmax > m_sf->Ns() || m_tmmin >= m_tmmax)
+        return tr("Invalid source or sample range.");
 
-    int inc = m_trstp;
-    if (inc < 1)
-        inc = 1;
+    QSaveFile out(m_outfn);
+    if (!out.open(QIODevice::WriteOnly))
+        return tr("Cannot create %1: %2").arg(m_outfn, out.errorString());
 
-    long long trccount = (m_trmax - m_trmin);
+    BinHed binary;
+    binary.set(1, m_frmt, m_sf->binHed());
+    binary.setVal(7, m_tmmax - m_tmmin);
+    if (!m_keys.isEmpty()) {
+        const auto *primary = m_sf->THdef(m_keys.first().header);
+        if (!primary)
+            return tr("Invalid primary header.");
+        // SEG-Y bytes 3229–3230 describe the ensemble type, not direction.
+        const QString name = primary->name;
+        binary.setVal(11, name == "CDP" ? 2 : name == "SP" ? 5 :
+                          name == "DSREG" ? 7 : 0);
+    }
 
-    if (m_trstp < 1)
-
-        for (tidx = m_trmin; tidx < m_trmax && m_error.isEmpty(); tidx += inc) {
-            long long ti = tidx;
-            if (m_rev)
-                ti = tcount - tidx - 1;
-
-            trbuf =
-                m_sf->MakeTrace(cnt, ti, 1, m_frmt, m_tmmin, m_tmmax, m_isProc);
-            writeOutput(outf, trbuf, cnt, m_outfn, &m_error);
-            pers = (100. * (tidx - m_trmin)) / trccount;
-            if (pp != pers) {
-                xpers(pers, "Saving...");
-                pp = pers;
-            }
-
-            delete[] trbuf;
+    QByteArray text(3200, ' ');
+    if (m_sf->typeName() == "SEG-Y") {
+        if (!m_keys.isEmpty()) {
+            if (binary.val(30) != 0)
+                return tr("Sorting files with extended textual headers is unsupported.");
+            if (source.size() != 3600LL + qint64(m_sf->Nt()) * m_sf->TrLength())
+                return tr("Sorting requires fixed-length SEG-Y traces with no extra records.");
+            if (m_sf->Format() != 1 && m_sf->Format() != 2 && m_sf->Format() != 3 &&
+                m_sf->Format() != 5 && m_sf->Format() != 8)
+                return tr("Unsupported SEG-Y input sample format for sorting.");
         }
+        QFile input(source.absoluteFilePath());
+        if (!input.open(QIODevice::ReadOnly) || input.read(text.data(), 3200) != 3200)
+            return tr("Cannot read the SEG-Y textual header.");
+    } else {
+        const auto lines = m_sf->TxtHed().toLocal8Bit().split('\n');
+        for (int i = 0; i < qMin(40, lines.size()); ++i)
+            memcpy(text.data() + i * 80, lines[i].constData(), qMin(80, lines[i].size()));
+        QByteArray encoded(3200, ' ');
+        asebdn(encoded.data(), text.data(), 3200);
+        text.swap(encoded);
+    }
+
+    if (out.write(text) != 3200 ||
+        out.write(reinterpret_cast<const char *>(binary.buf()), 400) != 400)
+        return tr("Cannot write file headers: %1").arg(out.errorString());
+    const QString error = m_keys.isEmpty() ? copySelected(out) : copySorted(out);
+    if (!error.isEmpty() || m_stop)
+        return error;
+    if (!m_written)
+        return tr("No traces selected.");
+    if (!out.commit())
+        return tr("Cannot finish %1: %2").arg(m_outfn, out.errorString());
+    emit saved(m_written);
+    return {};
 }
 
-void SaveAsWorker::CopyTrcByHdr(int outf)
+QString SaveAsWorker::writeTrace(QIODevice &out, int trace)
 {
-    long long tidx;
-    long long tcount = m_sf->Nt();
-    int cnt;
-    byte *trbuf;
-    int pp = -1;
-    int pers;
-
-    for (tidx = 0; tidx < tcount && m_error.isEmpty(); tidx++) {
-        long long ti = tidx;
-        if (m_rev)
-            ti = tcount - tidx - 1;
-
-        int h = m_sf->Rh(ti, m_selhi);
-
-        if (h < m_trmin || h > m_trmax) {
-            continue;
-        }
-
-        if (m_trstp > 1 && h % m_trstp)
-            continue;
-
-        trbuf = m_sf->MakeTrace(cnt, ti, 1, m_frmt, m_tmmin, m_tmmax, m_isProc);
-        writeOutput(outf, trbuf, cnt, m_outfn, &m_error);
-        pers = (100. * tidx) / tcount;
-        if (pp != pers) {
-            xpers(pers, "Saving...");
-            pp = pers;
-        }
-
-        delete[] trbuf;
+    int size = 0;
+    std::unique_ptr<byte[]> data(m_sf->MakeTrace(
+        size, trace, 1, m_frmt, m_tmmin, m_tmmax, m_isProc));
+    if (!data)
+        return tr("Cannot read trace %1.").arg(trace + 1);
+    if (!m_keys.isEmpty() && m_tmmin > 0) {
+        // SEG-Y delay (109–110) uses the time scalar at 215–216.
+        const int scalar = i2(data.get(), 215, 1);
+        const double units = scalar < 0 ? 1.0 / -scalar : qMax(1, scalar);
+        const double delay = i2(data.get(), 109, 1) +
+                             m_tmmin * m_sf->Si() * 1000.0 / units;
+        if (std::round(delay) < -32768 || std::round(delay) > 32767)
+            return tr("Time crop exceeds the recording delay range on trace %1.").arg(trace + 1);
+        si2(data.get(), 109, short(std::round(delay)), 1);
     }
+    if (out.write(reinterpret_cast<const char *>(data.get()), size) != size)
+        return tr("Cannot write trace %1: %2").arg(trace + 1).arg(out.errorString());
+    ++m_written;
+    return {};
+}
+
+QString SaveAsWorker::copySelected(QIODevice &out)
+{
+    const int nt = m_sf->Nt();
+    if (m_selhi < 0 || m_trstp < 0 ||
+        (!m_selhi && (m_trmin < 0 || m_trmax > nt || m_trmax <= m_trmin)))
+        return tr("Invalid trace selection.");
+    const int first = m_selhi ? 0 : m_trmin;
+    const int end = m_selhi ? nt : m_trmax;
+    const int step = m_selhi ? 1 : qMax(1, m_trstp);
+    int last = -1;
+    for (qint64 i = first; i < end && !m_stop; i += step) {
+        const int trace = m_rev ? nt - i - 1 : i;
+        const int progress = int(100 * (i - first) / (end - first));
+        if (progress != last) {
+            xpers(progress, tr("Saving…"));
+            last = progress;
+        }
+        if (m_selhi) {
+            const int h = m_sf->Rh(trace, m_selhi);
+            if (h < m_trmin || h > m_trmax || (m_trstp > 1 && h % m_trstp))
+                continue;
+        }
+        const QString error = writeTrace(out, trace);
+        if (!error.isEmpty())
+            return error;
+    }
+    return {};
 }
 
 //---------------------------------------------------------------------------------------------

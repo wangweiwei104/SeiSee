@@ -1398,6 +1398,16 @@ void MainWindow::FillDirGrid(QList<DirItem> list)
         }
 
         if (nf >= 0) {
+            // A directory scan can finish after Save As has started. Selecting
+            // the already-open file must not reopen it and delete the reader.
+            auto *current = seisSrc.Sfile();
+            if (SaveAsDlg.isVisible() || (current && current->Active() &&
+                QFileInfo(QString::fromLocal8Bit(current->Fname().c_str())) ==
+                    QFileInfo(QDir(curDir).filePath(find)))) {
+                const QSignalBlocker block(dirGrid);
+                dirGrid.setCurCell(nf);
+                return;
+            }
             dirGrid.setCurCell(nf);
             return; // Keep the requested file selected instead of immediately selecting "..".
         } else {
@@ -1728,6 +1738,8 @@ void MainWindow::hdrListDtGridEvent(qint64 row, int mode)
 
 void MainWindow::dirGridEvent(int row, int mode)
 {
+    if (SaveAsDlg.isVisible())
+        return;
     QString name = dirGrid.Cell(row, 0);
     int tag = dirGrid.Tag(row, 0);
     int frm = dirGrid.Tag(row, 1);
@@ -2010,6 +2022,11 @@ int MainWindow::xprintf(QPlainTextEdit *edit, const char *fmt, ...)
 
 void MainWindow::closeEvent(QCloseEvent *event)
 {
+    if (SaveAsDlg.isSaving()) {
+        SaveAsDlg.reject();
+        event->ignore();
+        return;
+    }
     if (velocityDialog)
         velocityDialog->close();
     if (fkDialog) fkDialog->close();
@@ -4789,7 +4806,7 @@ void MainWindow::on_ckTimLines_toggled(bool checked)
 
 bool MainWindow::openFile(const QString &fileName)
 {
-    if (fileName.isEmpty())
+    if (fileName.isEmpty() || SaveAsDlg.isVisible())
         return false;
 
     QFileInfo fi(fileName);
