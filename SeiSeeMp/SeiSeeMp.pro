@@ -22,6 +22,7 @@ SOURCES += main.cpp\
     axisdialog.cpp \
     exportdpimenustyle.cpp \
     workthread.cpp \
+    tracesort.cpp \
     saveasdialog.cpp \
     diffdialog.cpp \
     metricsdialog.cpp
